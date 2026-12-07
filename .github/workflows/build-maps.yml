@@ -50,7 +50,7 @@ jobs:
         run: |
           REGION="friuli-venezia-giulia"
           BOUNDS="12.30,45.55,13.95,46.68"
-          rm -rf work/*
+          sudo rm -rf work/*
 
           python3 tools/mapgen/extract_hiking_and_places.py \
             --pbf sources/nord-est-latest.osm.pbf \
@@ -80,6 +80,7 @@ jobs:
             --output="/data/work/${REGION}-hiking.mbtiles" \
             --force
 
+          sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
             --overlay "work/${REGION}-hiking.mbtiles"
@@ -92,7 +93,7 @@ jobs:
         run: |
           REGION="dolomiti-bellunesi"
           BOUNDS="11.65,46.10,12.45,46.75"
-          rm -rf work/*
+          sudo rm -rf work/*
 
           python3 tools/mapgen/extract_hiking_and_places.py \
             --pbf sources/nord-est-latest.osm.pbf \
@@ -122,6 +123,7 @@ jobs:
             --output="/data/work/${REGION}-hiking.mbtiles" \
             --force
 
+          sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
             --overlay "work/${REGION}-hiking.mbtiles"
