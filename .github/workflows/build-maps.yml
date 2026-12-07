@@ -25,16 +25,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare map output directory
-        run: mkdir -p dist-maps
+      - name: Prepare directories
+        run: mkdir -p dist-maps sources
+
+      - name: Download Geofabrik Nord-Est OSM extract
+        run: |
+          curl -fL --retry 3 -A "CrinaleMapBuilder/1.0" \
+            -o sources/nord-est-latest.osm.pbf \
+            "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
 
       - name: Build Friuli-Venezia Giulia PMTiles with Planetiler
         if: inputs.region == 'friuli-venezia-giulia' || inputs.region == 'all' || github.event_name == 'schedule'
         run: |
-          docker run --rm \
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/sources:/data/sources" \
             -v "${{ github.workspace }}/dist-maps:/data/output" \
             ghcr.io/onthegomap/planetiler:latest \
-            --area=nord-est \
+            --osm-path=/data/sources/nord-est-latest.osm.pbf \
             --bounds=12.30,45.55,13.95,46.68 \
             --download \
             --output=/data/output/friuli-venezia-giulia.pmtiles \
@@ -43,10 +50,11 @@ jobs:
       - name: Build Dolomiti PMTiles with Planetiler
         if: inputs.region == 'dolomiti-bellunesi' || inputs.region == 'all'
         run: |
-          docker run --rm \
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/sources:/data/sources" \
             -v "${{ github.workspace }}/dist-maps:/data/output" \
             ghcr.io/onthegomap/planetiler:latest \
-            --area=nord-est \
+            --osm-path=/data/sources/nord-est-latest.osm.pbf \
             --bounds=11.65,46.10,12.45,46.75 \
             --download \
             --output=/data/output/dolomiti-bellunesi.pmtiles \
