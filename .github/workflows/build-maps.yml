@@ -1,0 +1,73 @@
+name: Build Offline Maps
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Region extract to build
+        required: true
+        default: friuli-venezia-giulia
+        type: choice
+        options:
+          - friuli-venezia-giulia
+          - dolomiti-bellunesi
+          - all
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build-maps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare map output directory
+        run: mkdir -p dist-maps
+
+      - name: Build Friuli-Venezia Giulia PMTiles with Planetiler
+        if: inputs.region == 'friuli-venezia-giulia' || inputs.region == 'all' || github.event_name == 'schedule'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/dist-maps:/data/output" \
+            ghcr.io/onthegomap/planetiler:latest \
+            --area=nord-est \
+            --bounds=12.30,45.55,13.95,46.68 \
+            --download \
+            --output=/data/output/friuli-venezia-giulia.pmtiles \
+            --force
+
+      - name: Build Dolomiti PMTiles with Planetiler
+        if: inputs.region == 'dolomiti-bellunesi' || inputs.region == 'all'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/dist-maps:/data/output" \
+            ghcr.io/onthegomap/planetiler:latest \
+            --area=nord-est \
+            --bounds=11.65,46.10,12.45,46.75 \
+            --download \
+            --output=/data/output/dolomiti-bellunesi.pmtiles \
+            --force
+
+      - name: Generate catalog.json with SHA-256 checksums
+        run: |
+          python3 tools/mapgen/generate_catalog.py \
+            --dist-dir dist-maps \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            --output dist-maps/catalog.json
+          cat dist-maps/catalog.json
+
+      - name: Publish maps-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view maps-latest >/dev/null 2>&1; then
+            gh release upload maps-latest dist-maps/* --clobber
+          else
+            gh release create maps-latest dist-maps/* \
+              --title "Crinale Offline Maps (Latest)" \
+              --notes "Automated OpenStreetMap PMTiles packages built with Planetiler."
+          fi
