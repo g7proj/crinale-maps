@@ -83,9 +83,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
-            --overlay "work/${REGION}-hiking.mbtiles"
+            --overlay "work/${REGION}-hiking.mbtiles" \
+            --output "work/${REGION}-merged.mbtiles"
 
-          pmtiles convert "work/${REGION}-base.mbtiles" "dist-maps/${REGION}.pmtiles"
+          pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"
           pmtiles show "dist-maps/${REGION}.pmtiles"
 
       - name: Build Dolomiti PMTiles and Places Index
@@ -126,9 +127,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
-            --overlay "work/${REGION}-hiking.mbtiles"
+            --overlay "work/${REGION}-hiking.mbtiles" \
+            --output "work/${REGION}-merged.mbtiles"
 
-          pmtiles convert "work/${REGION}-base.mbtiles" "dist-maps/${REGION}.pmtiles"
+          pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"
           pmtiles show "dist-maps/${REGION}.pmtiles"
 
       - name: Generate catalog.json with SHA-256 checksums
