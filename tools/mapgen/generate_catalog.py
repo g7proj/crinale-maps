@@ -43,19 +43,21 @@ def build_catalog(dist_dir: Path, base_download_url: str) -> list[dict]:
         meta = REGION_METADATA.get(region_id)
         if meta is None:
             continue
-        entries.append(
-            {
-                "id": region_id,
-                "displayName": meta["displayName"],
-                "area": meta["area"],
-                "format": meta["format"],
-                "downloadUrl": f"{base}/{file_path.name}",
-                "sha256Checksum": compute_sha256(file_path),
-                "estimatedSizeBytes": file_path.stat().st_size,
-                "centerLat": meta["centerLat"],
-                "centerLon": meta["centerLon"],
-            }
-        )
+        entry = {
+            "id": region_id,
+            "displayName": meta["displayName"],
+            "area": meta["area"],
+            "format": meta["format"],
+            "downloadUrl": f"{base}/{file_path.name}",
+            "sha256Checksum": compute_sha256(file_path),
+            "estimatedSizeBytes": file_path.stat().st_size,
+            "centerLat": meta["centerLat"],
+            "centerLon": meta["centerLon"],
+        }
+        places_file = dist_dir / f"{region_id}-places.json"
+        if places_file.is_file():
+            entry["placesUrl"] = f"{base}/{places_file.name}"
+        entries.append(entry)
     return entries
 
 

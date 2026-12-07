@@ -25,8 +25,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install osmium and go-pmtiles
+        run: |
+          python3 -m pip install --break-system-packages osmium
+          curl -fL --retry 3 \
+            -o /tmp/go-pmtiles.tar.gz \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz"
+          tar -xzf /tmp/go-pmtiles.tar.gz -C /tmp pmtiles
+          sudo install -m 0755 /tmp/pmtiles /usr/local/bin/pmtiles
+          rm -f /tmp/go-pmtiles.tar.gz /tmp/pmtiles
+          pmtiles version
+
       - name: Prepare directories
-        run: mkdir -p dist-maps sources
+        run: mkdir -p dist-maps sources work
 
       - name: Download Geofabrik Nord-Est OSM extract
         run: |
@@ -34,31 +45,89 @@ jobs:
             -o sources/nord-est-latest.osm.pbf \
             "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
 
-      - name: Build Friuli-Venezia Giulia PMTiles with Planetiler
+      - name: Build Friuli-Venezia Giulia PMTiles and Places Index
         if: inputs.region == 'friuli-venezia-giulia' || inputs.region == 'all' || github.event_name == 'schedule'
         run: |
+          REGION="friuli-venezia-giulia"
+          BOUNDS="12.30,45.55,13.95,46.68"
+          rm -rf work/*
+
+          python3 tools/mapgen/extract_hiking_and_places.py \
+            --pbf sources/nord-est-latest.osm.pbf \
+            --bounds "${BOUNDS}" \
+            --hiking-out work/hiking_trails.geojson \
+            --places-out "dist-maps/${REGION}-places.json"
+
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
-            -v "${{ github.workspace }}/dist-maps:/data/output" \
+            -v "${{ github.workspace }}/work:/data/work" \
             ghcr.io/onthegomap/planetiler:latest \
             --osm-path=/data/sources/nord-est-latest.osm.pbf \
-            --bounds=12.30,45.55,13.95,46.68 \
+            --bounds="${BOUNDS}" \
             --download \
-            --output=/data/output/friuli-venezia-giulia.pmtiles \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-base.mbtiles" \
             --force
 
-      - name: Build Dolomiti PMTiles with Planetiler
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/work:/data/work" \
+            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
+            ghcr.io/onthegomap/planetiler:latest \
+            generate-custom \
+            --schema=/data/config/hiking_trails.yml \
+            --bounds="${BOUNDS}" \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-hiking.mbtiles" \
+            --force
+
+          python3 tools/mapgen/merge_mbtiles.py \
+            --base "work/${REGION}-base.mbtiles" \
+            --overlay "work/${REGION}-hiking.mbtiles"
+
+          pmtiles convert "work/${REGION}-base.mbtiles" "dist-maps/${REGION}.pmtiles"
+          pmtiles show "dist-maps/${REGION}.pmtiles"
+
+      - name: Build Dolomiti PMTiles and Places Index
         if: inputs.region == 'dolomiti-bellunesi' || inputs.region == 'all'
         run: |
+          REGION="dolomiti-bellunesi"
+          BOUNDS="11.65,46.10,12.45,46.75"
+          rm -rf work/*
+
+          python3 tools/mapgen/extract_hiking_and_places.py \
+            --pbf sources/nord-est-latest.osm.pbf \
+            --bounds "${BOUNDS}" \
+            --hiking-out work/hiking_trails.geojson \
+            --places-out "dist-maps/${REGION}-places.json"
+
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
-            -v "${{ github.workspace }}/dist-maps:/data/output" \
+            -v "${{ github.workspace }}/work:/data/work" \
             ghcr.io/onthegomap/planetiler:latest \
             --osm-path=/data/sources/nord-est-latest.osm.pbf \
-            --bounds=11.65,46.10,12.45,46.75 \
+            --bounds="${BOUNDS}" \
             --download \
-            --output=/data/output/dolomiti-bellunesi.pmtiles \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-base.mbtiles" \
             --force
+
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/work:/data/work" \
+            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
+            ghcr.io/onthegomap/planetiler:latest \
+            generate-custom \
+            --schema=/data/config/hiking_trails.yml \
+            --bounds="${BOUNDS}" \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-hiking.mbtiles" \
+            --force
+
+          python3 tools/mapgen/merge_mbtiles.py \
+            --base "work/${REGION}-base.mbtiles" \
+            --overlay "work/${REGION}-hiking.mbtiles"
+
+          pmtiles convert "work/${REGION}-base.mbtiles" "dist-maps/${REGION}.pmtiles"
+          pmtiles show "dist-maps/${REGION}.pmtiles"
 
       - name: Generate catalog.json with SHA-256 checksums
         run: |
@@ -77,5 +146,5 @@ jobs:
           else
             gh release create maps-latest dist-maps/* \
               --title "Crinale Offline Maps (Latest)" \
-              --notes "Automated OpenStreetMap PMTiles packages built with Planetiler."
+              --notes "Automated OpenStreetMap PMTiles packages with CAI/SAC hiking trails and offline places index."
           fi

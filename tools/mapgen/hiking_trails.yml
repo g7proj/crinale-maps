@@ -1,0 +1,28 @@
+schema_name: Crinale Hiking Trails
+schema_description: CAI and SAC classified hiking trails overlay
+is_overlay: true
+sources:
+  hiking:
+    type: geojson
+    local_path: /data/work/hiking_trails.geojson
+layers:
+  - id: hiking_trails
+    features:
+      - source: hiking
+        geometry: line
+        min_zoom: 10
+        max_zoom: 14
+        min_size_at_max_zoom: 0
+        tolerance_at_max_zoom: 0
+        include_when:
+          cai_grade:
+            - T
+            - E
+            - EE
+            - EEA
+            - UNKNOWN
+        attributes:
+          - key: cai_grade
+          - key: sac_scale
+          - key: ref
+          - key: name
