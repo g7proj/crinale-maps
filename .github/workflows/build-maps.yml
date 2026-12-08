@@ -36,8 +36,13 @@ jobs:
           rm -f /tmp/go-pmtiles.tar.gz /tmp/pmtiles
           pmtiles version
 
+      - name: Test map tooling
+        run: |
+          python3 -m pip install --break-system-packages pytest
+          python3 -m pytest -q tools/mapgen/tests
+
       - name: Prepare directories
-        run: mkdir -p dist-maps sources work
+        run: mkdir -p dist-maps sources work dem-cache
 
       - name: Download Geofabrik Nord-Est OSM extract
         run: |
@@ -57,6 +62,14 @@ jobs:
             --bounds "${BOUNDS}" \
             --hiking-out work/hiking_trails.geojson \
             --places-out "dist-maps/${REGION}-places.json"
+
+          python3 tools/mapgen/build_trail_graph.py \
+            --pbf sources/nord-est-latest.osm.pbf \
+            --bounds "${BOUNDS}" \
+            --region-id "${REGION}" \
+            --places "dist-maps/${REGION}-places.json" \
+            --dem-cache dem-cache \
+            --output "dist-maps/${REGION}-graph.sqlite"
 
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
@@ -101,6 +114,14 @@ jobs:
             --bounds "${BOUNDS}" \
             --hiking-out work/hiking_trails.geojson \
             --places-out "dist-maps/${REGION}-places.json"
+
+          python3 tools/mapgen/build_trail_graph.py \
+            --pbf sources/nord-est-latest.osm.pbf \
+            --bounds "${BOUNDS}" \
+            --region-id "${REGION}" \
+            --places "dist-maps/${REGION}-places.json" \
+            --dem-cache dem-cache \
+            --output "dist-maps/${REGION}-graph.sqlite"
 
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \

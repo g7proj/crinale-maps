@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 
+GRAPH_SCHEMA_VERSION = 1
+
 REGION_METADATA = {
     "friuli-venezia-giulia": {
         "displayName": "Friuli-Venezia Giulia",
@@ -57,6 +59,12 @@ def build_catalog(dist_dir: Path, base_download_url: str) -> list[dict]:
         places_file = dist_dir / f"{region_id}-places.json"
         if places_file.is_file():
             entry["placesUrl"] = f"{base}/{places_file.name}"
+        graph_file = dist_dir / f"{region_id}-graph.sqlite"
+        if graph_file.is_file():
+            entry["graphUrl"] = f"{base}/{graph_file.name}"
+            entry["graphSha256"] = compute_sha256(graph_file)
+            entry["graphSizeBytes"] = graph_file.stat().st_size
+            entry["graphSchemaVersion"] = GRAPH_SCHEMA_VERSION
         entries.append(entry)
     return entries
 

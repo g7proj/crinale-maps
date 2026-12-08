@@ -3,3 +3,5 @@ __pycache__/
 sources/
 work/
 dist-maps/
+dem-cache/
+.pytest_cache/
