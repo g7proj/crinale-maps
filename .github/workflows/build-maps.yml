@@ -25,9 +25,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install osmium and go-pmtiles
+      - name: Install osmium, GDAL, Python libs, and go-pmtiles
         run: |
-          python3 -m pip install --break-system-packages osmium
+          sudo apt-get update
+          sudo apt-get install -y gdal-bin
+          python3 -m pip install --break-system-packages osmium numpy pillow
           curl -fL --retry 3 \
             -o /tmp/go-pmtiles.tar.gz \
             "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz"
@@ -71,6 +73,18 @@ jobs:
             --dem-cache dem-cache \
             --output "dist-maps/${REGION}-graph.sqlite"
 
+          python3 tools/mapgen/build_contours.py \
+            --bounds "${BOUNDS}" \
+            --dem-cache dem-cache \
+            --output work/contours.geojson
+
+          python3 tools/mapgen/build_terrain.py \
+            --bounds "${BOUNDS}" \
+            --dem-cache dem-cache \
+            --region-id "${REGION}" \
+            --output "work/${REGION}-terrain.mbtiles"
+          pmtiles convert "work/${REGION}-terrain.mbtiles" "dist-maps/${REGION}-terrain.pmtiles"
+
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
             -v "${{ github.workspace }}/work:/data/work" \
@@ -93,10 +107,25 @@ jobs:
             --output="/data/work/${REGION}-hiking.mbtiles" \
             --force
 
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/work:/data/work" \
+            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
+            ghcr.io/onthegomap/planetiler:latest \
+            generate-custom \
+            --schema=/data/config/contours.yml \
+            --bounds="${BOUNDS}" \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-contours.mbtiles" \
+            --force
+
           sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
             --overlay "work/${REGION}-hiking.mbtiles" \
+            --output "work/${REGION}-with-hiking.mbtiles"
+          python3 tools/mapgen/merge_mbtiles.py \
+            --base "work/${REGION}-with-hiking.mbtiles" \
+            --overlay "work/${REGION}-contours.mbtiles" \
             --output "work/${REGION}-merged.mbtiles"
 
           pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"
@@ -123,6 +152,18 @@ jobs:
             --dem-cache dem-cache \
             --output "dist-maps/${REGION}-graph.sqlite"
 
+          python3 tools/mapgen/build_contours.py \
+            --bounds "${BOUNDS}" \
+            --dem-cache dem-cache \
+            --output work/contours.geojson
+
+          python3 tools/mapgen/build_terrain.py \
+            --bounds "${BOUNDS}" \
+            --dem-cache dem-cache \
+            --region-id "${REGION}" \
+            --output "work/${REGION}-terrain.mbtiles"
+          pmtiles convert "work/${REGION}-terrain.mbtiles" "dist-maps/${REGION}-terrain.pmtiles"
+
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
             -v "${{ github.workspace }}/work:/data/work" \
@@ -145,10 +186,25 @@ jobs:
             --output="/data/work/${REGION}-hiking.mbtiles" \
             --force
 
+          docker run --rm --network=host \
+            -v "${{ github.workspace }}/work:/data/work" \
+            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
+            ghcr.io/onthegomap/planetiler:latest \
+            generate-custom \
+            --schema=/data/config/contours.yml \
+            --bounds="${BOUNDS}" \
+            --maxzoom=14 \
+            --output="/data/work/${REGION}-contours.mbtiles" \
+            --force
+
           sudo chown -R "$(id -u):$(id -g)" work
           python3 tools/mapgen/merge_mbtiles.py \
             --base "work/${REGION}-base.mbtiles" \
             --overlay "work/${REGION}-hiking.mbtiles" \
+            --output "work/${REGION}-with-hiking.mbtiles"
+          python3 tools/mapgen/merge_mbtiles.py \
+            --base "work/${REGION}-with-hiking.mbtiles" \
+            --overlay "work/${REGION}-contours.mbtiles" \
             --output "work/${REGION}-merged.mbtiles"
 
           pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"

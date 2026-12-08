@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 GRAPH_SCHEMA_VERSION = 1
+TERRAIN_SCHEMA_VERSION = 1
 
 REGION_METADATA = {
     "friuli-venezia-giulia": {
@@ -65,6 +66,12 @@ def build_catalog(dist_dir: Path, base_download_url: str) -> list[dict]:
             entry["graphSha256"] = compute_sha256(graph_file)
             entry["graphSizeBytes"] = graph_file.stat().st_size
             entry["graphSchemaVersion"] = GRAPH_SCHEMA_VERSION
+        terrain_file = dist_dir / f"{region_id}-terrain.pmtiles"
+        if terrain_file.is_file():
+            entry["terrainUrl"] = f"{base}/{terrain_file.name}"
+            entry["terrainSha256"] = compute_sha256(terrain_file)
+            entry["terrainSizeBytes"] = terrain_file.stat().st_size
+            entry["terrainSchemaVersion"] = TERRAIN_SCHEMA_VERSION
         entries.append(entry)
     return entries
 

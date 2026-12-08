@@ -1,0 +1,36 @@
+schema_name: Crinale Contours
+schema_description: Elevation contour lines (25m minor, 100m index)
+is_overlay: true
+sources:
+  contours:
+    type: geojson
+    local_path: /data/work/contours.geojson
+layers:
+  - id: contour
+    features:
+      - source: contours
+        geometry: line
+        min_zoom: 11
+        max_zoom: 14
+        min_size_at_max_zoom: 0
+        include_when:
+          idx:
+            - 1
+        attributes:
+          - key: ele
+            type: integer
+          - key: idx
+            type: integer
+      - source: contours
+        geometry: line
+        min_zoom: 13
+        max_zoom: 14
+        min_size_at_max_zoom: 0
+        include_when:
+          idx:
+            - 0
+        attributes:
+          - key: ele
+            type: integer
+          - key: idx
+            type: integer
