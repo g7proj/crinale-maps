@@ -139,3 +139,26 @@ def test_hgt_bilinear_interpolation(tmp_path: Path) -> None:
     dem = btg.HgtDem(tmp_path)
     assert dem.elevation(46.5, 13.5) == pytest.approx(600.0, abs=0.01)
     assert dem.tile_name(46, 13) == "N46E013"
+
+
+def test_simplify_polyline_drops_collinear_points_and_keeps_corners() -> None:
+    straight = [(46.0, 13.0 + i * 0.0001) for i in range(10)]
+    assert btg.simplify_polyline(straight) == [straight[0], straight[-1]]
+    corner = [(46.0, 13.0), (46.0, 13.001), (46.001, 13.001)]
+    assert btg.simplify_polyline(corner) == corner
+
+
+def test_prune_far_roads_keeps_roads_near_trails_only() -> None:
+    trail = {"grade": "E", "surface": "path"}
+    near = {"grade": "", "surface": "road"}
+    far = {"grade": "", "surface": "road"}
+    edges = [
+        (trail, 1, 2, [], 100.0),
+        (near, 2, 3, [], 1000.0),
+        (far, 3, 4, [], 3000.0),
+        (far, 4, 5, [], 3000.0),
+        (far, 5, 6, [], 3000.0),
+    ]
+    kept = btg.prune_far_roads(edges)
+    assert edges[0] in kept and edges[1] in kept and edges[2] in kept  # 3 reached at 1000 m, 4 at 4000 m
+    assert edges[4] not in kept

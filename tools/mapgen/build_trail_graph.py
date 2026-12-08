@@ -22,6 +22,7 @@ import argparse
 import gzip
 import json
 import math
+import heapq
 import sqlite3
 import sys
 import urllib.error
@@ -50,12 +51,14 @@ CELL_LON_MULTIPLIER = 1_000_000
 MIN_COMPONENT_LENGTH_M = 200.0
 POI_SNAP_RADIUS_M = 150.0
 ELEVATION_SMOOTHING_M = 3.0
+SIMPLIFY_TOLERANCE_M = 3.0
+MAX_ROAD_DISTANCE_FROM_TRAIL_M = 5000.0
 MAX_GRAPH_BYTES = 60 * 1024 * 1024
 EARTH_RADIUS_M = 6371008.8
 
 PATH_HIGHWAYS = {"path", "footway", "bridleway", "steps", "via_ferrata", "pedestrian"}
 TRACK_HIGHWAYS = {"track"}
-ROAD_HIGHWAYS = {"living_street", "residential", "service", "unclassified", "tertiary"}
+ROAD_HIGHWAYS = {"living_street", "residential", "unclassified", "tertiary"}
 WALKABLE_HIGHWAYS = PATH_HIGHWAYS | TRACK_HIGHWAYS | ROAD_HIGHWAYS
 BLOCKED_ACCESS = {"private", "no"}
 ALLOWED_FOOT = {"yes", "designated", "permissive"}
@@ -115,6 +118,37 @@ def decode_geometry(blob: bytes) -> list[tuple[int, int, int]]:
         prev = [p + d for p, d in zip(prev, deltas)]
         vertices.append((prev[0], prev[1], prev[2]))
     return vertices
+
+
+def simplify_polyline(points: list[tuple[float, float]], tolerance_m: float = SIMPLIFY_TOLERANCE_M) -> list[tuple[float, float]]:
+    """Douglas-Peucker on a local equirectangular projection; end points are always kept."""
+    if len(points) <= 2:
+        return points
+    lat0 = math.radians(points[0][0])
+    scale_lon = math.cos(lat0) * 111_320.0
+    xy = [(lon * scale_lon, lat * 110_540.0) for lat, lon in points]
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        first, last = stack.pop()
+        (x1, y1), (x2, y2) = xy[first], xy[last]
+        dx, dy = x2 - x1, y2 - y1
+        norm = math.hypot(dx, dy)
+        best, best_index = -1.0, -1
+        for index in range(first + 1, last):
+            x, y = xy[index]
+            if norm == 0.0:
+                dist = math.hypot(x - x1, y - y1)
+            else:
+                dist = abs(dy * (x - x1) - dx * (y - y1)) / norm
+            if dist > best:
+                best, best_index = dist, index
+        if best > tolerance_m:
+            keep[best_index] = True
+            stack.append((first, best_index))
+            stack.append((best_index, last))
+    return [point for point, flag in zip(points, keep) if flag]
 
 
 def ascent_descent(elevations: list[float], threshold: float = ELEVATION_SMOOTHING_M) -> tuple[float, float]:
@@ -270,8 +304,40 @@ class WayCollector(osmium.SimpleHandler):
                 "surface": surface_for(highway),
                 "ref": ref,
                 "name": name,
+                "is_trail": bool(grade) or highway in {"path", "via_ferrata"},
             }
         )
+
+
+def is_trail_edge(way: dict) -> bool:
+    return bool(way.get("is_trail")) or bool(way["grade"])
+
+
+def prune_far_roads(edges: list, max_distance_m: float = MAX_ROAD_DISTANCE_FROM_TRAIL_M) -> list:
+    """Keeps trails plus tracks/roads within ``max_distance_m`` (network distance) of a trail.
+
+    Drops lowland/urban road networks that are useless for hiking and dominate the file size.
+    """
+    adjacency: dict[int, list[tuple[int, float]]] = {}
+    sources: list[int] = []
+    for way, a, b, _coords, length, *_ in edges:
+        adjacency.setdefault(a, []).append((b, length))
+        adjacency.setdefault(b, []).append((a, length))
+        if is_trail_edge(way):
+            sources.extend((a, b))
+    dist: dict[int, float] = {node: 0.0 for node in sources}
+    heap = [(0.0, node) for node in dist]
+    heapq.heapify(heap)
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist.get(node, math.inf):
+            continue
+        for neighbor, length in adjacency.get(node, ()):
+            nd = d + length
+            if nd <= max_distance_m and nd < dist.get(neighbor, math.inf):
+                dist[neighbor] = nd
+                heapq.heappush(heap, (nd, neighbor))
+    return [e for e in edges if is_trail_edge(e[0]) or e[1] in dist or e[2] in dist]
 
 
 class UnionFind:
@@ -371,10 +437,13 @@ def build_graph(
         length = sum(haversine_m(*coords[i - 1], *coords[i]) for i in range(1, len(coords)))
         if from_osm == to_osm and length < 5.0:
             continue
+        coords = simplify_polyline(coords)
         eles = [elevation(lat, lon) for lat, lon in coords]
         ascent, descent = ascent_descent(eles)
         vertices = [(round(lat * 1e6), round(lon * 1e6), round(e)) for (lat, lon), e in zip(coords, eles)]
         edges.append((way, graph_node(from_osm), graph_node(to_osm), coords, length, ascent, descent, vertices))
+
+    edges = prune_far_roads(edges)
 
     # Drop tiny disconnected islands.
     union = UnionFind(len(node_rows) + 1)
@@ -402,7 +471,7 @@ def build_graph(
                 length_m REAL NOT NULL, ascent_m REAL NOT NULL, descent_m REAL NOT NULL,
                 grade TEXT NOT NULL, surface TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL,
                 geometry BLOB NOT NULL);
-            CREATE TABLE edge_cells (cell INTEGER NOT NULL, edge_id INTEGER NOT NULL);
+            CREATE TABLE edge_cells (cell INTEGER NOT NULL, edge_id INTEGER NOT NULL, PRIMARY KEY (cell, edge_id)) WITHOUT ROWID;
             CREATE TABLE pois (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
                 lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, ele INTEGER, node_id INTEGER);
@@ -433,14 +502,10 @@ def build_graph(
                 ),
             )
             cell_rows.extend((cell, edge_id) for cell in cells_for_polyline(coords))
-        conn.executemany("INSERT INTO edge_cells VALUES (?, ?)", cell_rows)
+        conn.executemany("INSERT OR IGNORE INTO edge_cells VALUES (?, ?)", sorted(cell_rows))
 
         poi_count = insert_pois(conn, places_path, kept_node_coords, elevation)
 
-        conn.execute("CREATE INDEX idx_edge_cells_cell ON edge_cells(cell)")
-        conn.execute("CREATE INDEX idx_edges_from ON edges(from_node)")
-        conn.execute("CREATE INDEX idx_edges_to ON edges(to_node)")
-        conn.execute("CREATE INDEX idx_pois_node ON pois(node_id)")
         counts = {"nodes": len(used_nodes), "edges": len(kept), "pois": poi_count}
         meta = {
             "schema_version": str(SCHEMA_VERSION),
