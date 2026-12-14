@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       regions: ${{ steps.select.outputs.regions }}
+      sources: ${{ steps.select.outputs.sources }}
       is_full_build: ${{ steps.select.outputs.is_full_build }}
     steps:
       - name: Checkout repository
@@ -39,7 +40,7 @@ jobs:
       - name: Test map tooling
         run: python3 -m pytest -q tools/mapgen/tests
 
-      - name: Select region build matrix
+      - name: Select region and source build matrices
         id: select
         env:
           INPUT_REGION: ${{ inputs.region || 'all' }}
@@ -51,25 +52,68 @@ jobs:
           from pathlib import Path
 
           regions = json.loads(Path("tools/mapgen/regions.json").read_text(encoding="utf-8"))
+          by_id = {r["id"]: r for r in regions}
           all_ids = [r["id"] for r in regions]
           is_full = os.environ["EVENT_NAME"] == "schedule" or os.environ["INPUT_REGION"] == "all"
           selected = all_ids if is_full else [os.environ["INPUT_REGION"]]
 
-          for region_id in selected:
-              if region_id not in all_ids:
-                  raise SystemExit(f"Unknown region id: {region_id}")
+          sources = sorted({
+              src
+              for region_id in selected
+              for src in by_id[region_id]["pbfSources"]
+          })
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"regions={json.dumps(selected)}\n")
+              fh.write(f"sources={json.dumps(sources)}\n")
               fh.write(f"is_full_build={'true' if is_full else 'false'}\n")
           PY
 
-  build-region:
+  clip-source:
     needs: prepare-matrix
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
+      matrix:
+        source: ${{ fromJson(needs.prepare-matrix.outputs.sources) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install osmium-tool and pyosmium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool
+          python3 -m pip install --break-system-packages osmium
+
+      - name: Download and clip ${{ matrix.source }}
+        env:
+          SOURCE: ${{ matrix.source }}
+          REGIONS_JSON: ${{ needs.prepare-matrix.outputs.regions }}
+        run: |
+          python3 tools/mapgen/prepare_region_pbf.py clip-source \
+            --source "${SOURCE}" \
+            --regions-json "${REGIONS_JSON}" \
+            --regions-file tools/mapgen/regions.json \
+            --work-dir work/raw \
+            --out-dir work/clips
+
+      - name: Upload clipped PBF extracts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips-${{ strategy.job-index }}
+          path: work/clips
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  build-region:
+    needs: [prepare-matrix, clip-source]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 7
       matrix:
         region: ${{ fromJson(needs.prepare-matrix.outputs.regions) }}
     steps:
@@ -90,7 +134,14 @@ jobs:
           pmtiles version
 
       - name: Prepare directories
-        run: mkdir -p dist-maps sources work dem-cache
+        run: mkdir -p dist-maps sources work/all-clips dem-cache
+
+      - name: Download clipped PBF extracts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: clips-*
+          path: work/all-clips
+          merge-multiple: true
 
       - name: Build ${{ matrix.region }} offline map package
         env:
@@ -104,12 +155,12 @@ jobs:
           ')
           echo "Building region=${REGION} bounds=${BOUNDS}"
 
-          python3 tools/mapgen/prepare_region_pbf.py \
+          python3 tools/mapgen/prepare_region_pbf.py assemble-region \
             --region "${REGION}" \
             --regions-file tools/mapgen/regions.json \
-            --work-dir work/pbf \
+            --clips-dir "work/all-clips/${REGION}" \
             --output "sources/${REGION}.osm.pbf"
-          rm -rf work/pbf
+          rm -rf work/all-clips
 
           python3 tools/mapgen/extract_hiking_and_places.py \
             --pbf "sources/${REGION}.osm.pbf" \
@@ -188,6 +239,7 @@ jobs:
         with:
           name: map-${{ matrix.region }}
           path: dist-maps/*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 

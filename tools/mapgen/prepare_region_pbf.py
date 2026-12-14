@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepares a clipped, optionally merged and deduplicated OSM PBF extract for a region."""
+"""Prepares clipped, merged, and deduplicated OSM PBF extracts for Crinale regions."""
 
 from __future__ import annotations
 
@@ -20,6 +20,14 @@ DEFAULT_PAD_DEG = 0.15
 GEOFABRIK_BASE_URL = "https://download.geofabrik.de/europe"
 REGION_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 SOURCE_RE = re.compile(r"^[a-z0-9/_-]+$")
+
+
+def source_slug(source: str) -> str:
+    """Converts a Geofabrik source key (e.g. ``italy/nord-est``) into a safe filename slug."""
+    cleaned = source.strip().strip("/")
+    if not cleaned or not SOURCE_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid Geofabrik source key: {source!r}")
+    return cleaned.replace("/", "_")
 
 
 def load_regions(regions_file: Path = DEFAULT_REGIONS_FILE) -> list[dict[str, Any]]:
@@ -66,7 +74,10 @@ def get_region(regions_file: Path, region_id: str) -> dict[str, Any]:
     raise KeyError(f"Unknown region id: {region_id}")
 
 
-def pad_bounds(bounds: list[float] | tuple[float, float, float, float], pad_deg: float = DEFAULT_PAD_DEG) -> tuple[float, float, float, float]:
+def pad_bounds(
+    bounds: list[float] | tuple[float, float, float, float],
+    pad_deg: float = DEFAULT_PAD_DEG,
+) -> tuple[float, float, float, float]:
     """Expands [min_lon, min_lat, max_lon, max_lat] by ``pad_deg`` clamped to WGS84 limits."""
     if len(bounds) != 4:
         raise ValueError(f"Expected 4 bounds values, got {len(bounds)}")
@@ -90,21 +101,24 @@ def geofabrik_url(source: str) -> str:
 
 
 class _DuplicateVersionScanner(osmium.SimpleHandler):
-    """Pass 1: identifies OSM objects appearing multiple times and tracks their highest version."""
+    """Pass 1: identifies duplicate OSM objects on a sorted stream in O(1) memory."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.seen_versions: dict[tuple[str, int], int] = {}
+        self._last_type: str | None = None
+        self._last_id: int = -1
+        self._last_version: int = -1
         self.duplicate_max_version: dict[tuple[str, int], int] = {}
 
     def _record(self, obj_type: str, obj_id: int, version: int) -> None:
-        key = (obj_type, obj_id)
-        previous = self.seen_versions.get(key)
-        if previous is None:
-            self.seen_versions[key] = version
+        if obj_type == self._last_type and obj_id == self._last_id:
+            best = max(self._last_version, version)
+            self.duplicate_max_version[(obj_type, obj_id)] = best
+            self._last_version = best
         else:
-            best = max(previous, self.duplicate_max_version.get(key, previous), version)
-            self.duplicate_max_version[key] = best
+            self._last_type = obj_type
+            self._last_id = obj_id
+            self._last_version = version
 
     def node(self, n) -> None:
         self._record("n", n.id, n.version)
@@ -153,7 +167,8 @@ class _DeduplicatingWriter(osmium.SimpleHandler):
 def deduplicate_pbf(input_path: Path, output_path: Path) -> int:
     """Removes duplicate object IDs (keeping the highest version) from a merged OSM file.
 
-    Returns the number of dropped duplicate objects. When no duplicates exist, moves or copies
+    Assumes ``input_path`` is ordered by ``(type, id)`` as produced by ``osmium merge``.
+    Returns the number of dropped duplicate objects. When no duplicates exist, moves
     ``input_path`` directly to ``output_path`` without rewriting.
     """
     scanner = _DuplicateVersionScanner()
@@ -198,6 +213,12 @@ def _download_geofabrik_extract(source: str, target_path: Path) -> None:
         [
             "curl",
             "-fL",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "20480",
+            "--speed-time",
+            "60",
             "--retry",
             "5",
             "--retry-delay",
@@ -212,6 +233,100 @@ def _download_geofabrik_extract(source: str, target_path: Path) -> None:
     )
 
 
+def clip_source_for_regions(
+    source: str,
+    region_ids: list[str],
+    regions_file: Path,
+    work_dir: Path,
+    out_dir: Path,
+    pad_deg: float = DEFAULT_PAD_DEG,
+    keep_downloads: bool = False,
+) -> list[Path]:
+    """Downloads ``source`` once and clips out bounding boxes for all matching ``region_ids``."""
+    selected = set(region_ids)
+    matching_regions = [
+        region
+        for region in load_regions(regions_file)
+        if region["id"] in selected and source in region["pbfSources"]
+    ]
+    if not matching_regions:
+        return []
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    slug = source_slug(source)
+    raw_pbf = work_dir / f"raw-{slug}.osm.pbf"
+    _download_geofabrik_extract(source, raw_pbf)
+
+    outputs: list[Path] = []
+    try:
+        for region in matching_regions:
+            region_id = region["id"]
+            min_lon, min_lat, max_lon, max_lat = pad_bounds(region["bounds"], pad_deg=pad_deg)
+            bbox_arg = f"{min_lon:.6f},{min_lat:.6f},{max_lon:.6f},{max_lat:.6f}"
+            region_clip_dir = out_dir / region_id
+            region_clip_dir.mkdir(parents=True, exist_ok=True)
+            clip_path = region_clip_dir / f"{slug}.osm.pbf"
+
+            print(f"Clipping {raw_pbf.name} for {region_id} ({bbox_arg})")
+            _run(
+                [
+                    "osmium",
+                    "extract",
+                    "--bbox",
+                    bbox_arg,
+                    "--strategy=smart",
+                    "--overwrite",
+                    str(raw_pbf),
+                    "-o",
+                    str(clip_path),
+                ]
+            )
+            outputs.append(clip_path)
+    finally:
+        if not keep_downloads:
+            raw_pbf.unlink(missing_ok=True)
+
+    return outputs
+
+
+def assemble_region_pbf(
+    region_id: str,
+    regions_file: Path,
+    clips_dir: Path,
+    output_path: Path,
+) -> Path:
+    """Merges and deduplicates pre-clipped source PBFs in ``clips_dir`` for ``region_id``."""
+    region = get_region(regions_file, region_id)
+    clips = [clips_dir / f"{source_slug(source)}.osm.pbf" for source in region["pbfSources"]]
+    for clip in clips:
+        if not clip.is_file():
+            raise FileNotFoundError(f"Missing clip for {region_id}: {clip}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(clips) == 1:
+        output_path.unlink(missing_ok=True)
+        shutil.move(str(clips[0]), str(output_path))
+        print(f"Prepared single-source PBF: {output_path}")
+        return output_path
+
+    merged_raw = output_path.parent / f"{region_id}-merged-raw.osm.pbf"
+    print(f"Merging {len(clips)} clipped extracts into {merged_raw.name}")
+    _run(
+        [
+            "osmium",
+            "merge",
+            "--overwrite",
+            *[str(path) for path in clips],
+            "-o",
+            str(merged_raw),
+        ]
+    )
+    dropped = deduplicate_pbf(merged_raw, output_path)
+    merged_raw.unlink(missing_ok=True)
+    print(f"Prepared merged PBF {output_path} (dropped {dropped} duplicate object(s))")
+    return output_path
+
+
 def prepare_region_pbf(
     region_id: str,
     regions_file: Path,
@@ -220,84 +335,67 @@ def prepare_region_pbf(
     pad_deg: float = DEFAULT_PAD_DEG,
     keep_downloads: bool = False,
 ) -> Path:
-    """Downloads, clips, merges, and deduplicates Geofabrik PBF extracts for ``region_id``."""
+    """Convenience single-region wrapper: clips all required sources then assembles ``output_path``."""
     region = get_region(regions_file, region_id)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    min_lon, min_lat, max_lon, max_lat = pad_bounds(region["bounds"], pad_deg=pad_deg)
-    bbox_arg = f"{min_lon:.6f},{min_lat:.6f},{max_lon:.6f},{max_lat:.6f}"
-    clipped_files: list[Path] = []
-
-    for idx, source in enumerate(region["pbfSources"]):
-        safe_slug = source.replace("/", "_")
-        raw_pbf = work_dir / f"raw-{safe_slug}.osm.pbf"
-        clipped_pbf = work_dir / f"clip-{idx}-{safe_slug}.osm.pbf"
-
-        _download_geofabrik_extract(source, raw_pbf)
-        print(f"Clipping {raw_pbf.name} to bbox {bbox_arg}")
-        _run(
-            [
-                "osmium",
-                "extract",
-                "--bbox",
-                bbox_arg,
-                "--strategy=smart",
-                "--overwrite",
-                str(raw_pbf),
-                "-o",
-                str(clipped_pbf),
-            ]
+    clips_root = work_dir / "clips"
+    for source in region["pbfSources"]:
+        clip_source_for_regions(
+            source=source,
+            region_ids=[region_id],
+            regions_file=regions_file,
+            work_dir=work_dir,
+            out_dir=clips_root,
+            pad_deg=pad_deg,
+            keep_downloads=keep_downloads,
         )
-        if not keep_downloads:
-            raw_pbf.unlink(missing_ok=True)
-        clipped_files.append(clipped_pbf)
-
-    if len(clipped_files) == 1:
-        output_path.unlink(missing_ok=True)
-        shutil.move(str(clipped_files[0]), str(output_path))
-        print(f"Prepared single-source PBF: {output_path}")
-        return output_path
-
-    merged_raw = work_dir / f"{region_id}-merged-raw.osm.pbf"
-    print(f"Merging {len(clipped_files)} clipped extracts into {merged_raw.name}")
-    _run(
-        [
-            "osmium",
-            "merge",
-            "--overwrite",
-            *[str(path) for path in clipped_files],
-            "-o",
-            str(merged_raw),
-        ]
+    return assemble_region_pbf(
+        region_id=region_id,
+        regions_file=regions_file,
+        clips_dir=clips_root / region_id,
+        output_path=output_path,
     )
-    for clip in clipped_files:
-        clip.unlink(missing_ok=True)
-
-    dropped = deduplicate_pbf(merged_raw, output_path)
-    merged_raw.unlink(missing_ok=True)
-    print(f"Prepared merged PBF {output_path} (dropped {dropped} duplicate object(s))")
-    return output_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare clipped/merged Geofabrik PBF for a Crinale region")
-    parser.add_argument("--region", required=True, help="Region ID from regions.json")
-    parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--pad-deg", type=float, default=DEFAULT_PAD_DEG)
-    parser.add_argument("--keep-downloads", action="store_true")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(description="Prepare clipped/merged Geofabrik PBF extracts")
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    prepare_region_pbf(
-        region_id=args.region,
-        regions_file=args.regions_file,
-        work_dir=args.work_dir,
-        output_path=args.output,
-        pad_deg=args.pad_deg,
-        keep_downloads=args.keep_downloads,
-    )
+    clip_parser = subparsers.add_parser("clip-source", help="Download one Geofabrik PBF and clip all matching regions")
+    clip_parser.add_argument("--source", required=True, help="Geofabrik Europe sub-region key (e.g. italy/nord-est)")
+    clip_parser.add_argument("--regions-json", required=True, help="JSON array of target region IDs")
+    clip_parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
+    clip_parser.add_argument("--work-dir", type=Path, required=True)
+    clip_parser.add_argument("--out-dir", type=Path, required=True)
+    clip_parser.add_argument("--pad-deg", type=float, default=DEFAULT_PAD_DEG)
+    clip_parser.add_argument("--keep-downloads", action="store_true")
+
+    assemble_parser = subparsers.add_parser("assemble-region", help="Merge and deduplicate clips for one region")
+    assemble_parser.add_argument("--region", required=True, help="Region ID from regions.json")
+    assemble_parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
+    assemble_parser.add_argument("--clips-dir", type=Path, required=True)
+    assemble_parser.add_argument("--output", type=Path, required=True)
+
+    args = parser.parse_args()
+    if args.command == "clip-source":
+        region_ids = json.loads(args.regions_json)
+        if not isinstance(region_ids, list) or not all(isinstance(r, str) for r in region_ids):
+            raise ValueError("--regions-json must be a JSON array of region ID strings")
+        clip_source_for_regions(
+            source=args.source,
+            region_ids=region_ids,
+            regions_file=args.regions_file,
+            work_dir=args.work_dir,
+            out_dir=args.out_dir,
+            pad_deg=args.pad_deg,
+            keep_downloads=args.keep_downloads,
+        )
+    elif args.command == "assemble-region":
+        assemble_region_pbf(
+            region_id=args.region,
+            regions_file=args.regions_file,
+            clips_dir=args.clips_dir,
+            output_path=args.output,
+        )
 
 
 if __name__ == "__main__":
