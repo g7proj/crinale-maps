@@ -222,28 +222,32 @@ def _download_extract(source: str, target_path: Path) -> None:
     if jitter > 0:
         time.sleep(jitter)
     print(f"Downloading {url} -> {target_path}")
-    _run(
-        [
-            "curl",
-            "-fL",
-            "--connect-timeout",
-            "30",
-            "--speed-limit",
-            "20480",
-            "--speed-time",
-            "60",
-            "--retry",
-            "8",
-            "--retry-delay",
-            "15",
-            "--retry-all-errors",
-            "-A",
-            "CrinaleMapBuilder/1.0",
-            "-o",
-            str(target_path),
-            url,
-        ]
-    )
+    base_cmd = [
+        "curl",
+        "-fL",
+        "--connect-timeout",
+        "30",
+        "--speed-limit",
+        "20480",
+        "--speed-time",
+        "60",
+        "--retry",
+        "8",
+        "--retry-delay",
+        "15",
+        "--retry-all-errors",
+        "-A",
+        "CrinaleMapBuilder/1.0",
+        "-o",
+        str(target_path),
+        url,
+    ]
+    try:
+        _run(base_cmd)
+    except subprocess.CalledProcessError:
+        target_path.unlink(missing_ok=True)
+        print(f"Retrying {url} with --ipv4")
+        _run(["curl", "--ipv4", *base_cmd[1:]])
 
 
 def clip_source_for_regions(

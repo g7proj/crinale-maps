@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -287,3 +288,24 @@ def test_generate_catalog_preserves_order_and_merges_existing(tmp_path: Path) ->
     assert dolomiti["macroArea"] == "Alpi Orientali"
     assert dolomiti["bounds"] == [11.25, 46.0, 12.5, 46.76]
     assert dolomiti["placesUrl"] == "https://example.com/maps/dolomiti-places.json"
+
+
+def test_download_extract_falls_back_to_ipv4(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    target = tmp_path / "slovenia.osm.pbf"
+
+    def fake_run(cmd: list[str]) -> None:
+        calls.append(cmd)
+        if len(calls) == 1:
+            target.write_bytes(b"partial")
+            raise subprocess.CalledProcessError(7, cmd)
+        target.write_bytes(b"complete")
+
+    monkeypatch.setattr(prp, "_run", fake_run)
+    monkeypatch.setattr(prp.time, "sleep", lambda _secs: None)
+
+    prp._download_extract("geofabrik:slovenia", target)
+    assert len(calls) == 2
+    assert "--ipv4" not in calls[0]
+    assert "--ipv4" in calls[1]
+    assert target.read_bytes() == b"complete"
