@@ -61,12 +61,32 @@ def test_pad_bounds_clamps_to_wgs84() -> None:
     assert prp.pad_bounds([-179.95, -89.95, 179.95, 89.95], pad_deg=0.2) == (-180.0, -90.0, 180.0, 90.0)
 
 
-def test_geofabrik_url_formats_europe_subpath() -> None:
+def test_source_url_supports_osmfr_and_geofabrik() -> None:
     assert (
-        prp.geofabrik_url("italy/nord-est")
-        == "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
+        prp.source_url("osmfr:italy/veneto")
+        == "https://download.openstreetmap.fr/extracts/europe/italy/veneto-latest.osm.pbf"
     )
-    assert prp.geofabrik_url("slovenia") == "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf"
+    assert (
+        prp.source_url("geofabrik:slovenia")
+        == "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf"
+    )
+    try:
+        prp.source_url("italy/nord-est")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for missing provider prefix")
+
+
+def test_source_slug_normalizes_and_validates() -> None:
+    assert prp.source_slug("osmfr:italy/friuli_venezia_giulia") == "osmfr_italy_friuli_venezia_giulia"
+    assert prp.source_slug("geofabrik:slovenia") == "geofabrik_slovenia"
+    try:
+        prp.source_slug("osmfr:../escape")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for path traversal source")
 
 
 def test_deduplicate_pbf_keeps_highest_version(tmp_path: Path) -> None:
@@ -132,6 +152,88 @@ def test_deduplicate_pbf_fast_path_when_no_duplicates(tmp_path: Path) -> None:
     assert collector.ways == [(10, 1)]
 
 
+def test_deduplicate_pbf_handles_three_versions_and_same_version_dups(tmp_path: Path) -> None:
+    osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="2" lat="46.500" lon="13.500"/>
+  <node id="1" version="5" lat="46.501" lon="13.501"/>
+  <node id="1" version="3" lat="46.502" lon="13.502"/>
+  <node id="2" version="4" lat="46.503" lon="13.503"/>
+  <node id="2" version="4" lat="46.503" lon="13.503"/>
+</osm>
+"""
+    raw_file = tmp_path / "dups.osm"
+    out_file = tmp_path / "deduped.osm.pbf"
+    raw_file.write_text(osm_xml, encoding="utf-8")
+
+    dropped = prp.deduplicate_pbf(raw_file, out_file)
+    assert dropped == 3
+
+    collector = _CountingCollector()
+    collector.apply_file(str(out_file), locations=False)
+    assert collector.nodes == [(1, 5), (2, 4)]
+
+
+def test_assemble_region_pbf_single_source_and_missing_clip(tmp_path: Path) -> None:
+    custom_regions = tmp_path / "regions.json"
+    custom_regions.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "single-test",
+                    "displayName": "Single Test",
+                    "macroArea": "Test",
+                    "area": "Test",
+                    "format": "PMTILES",
+                    "bounds": [11.0, 45.5, 12.0, 46.0],
+                    "centerLat": 45.75,
+                    "centerLon": 11.5,
+                    "pbfSources": ["osmfr:italy/veneto"],
+                },
+                {
+                    "id": "multi-test",
+                    "displayName": "Multi Test",
+                    "macroArea": "Test",
+                    "area": "Test",
+                    "format": "PMTILES",
+                    "bounds": [11.0, 45.5, 12.0, 46.0],
+                    "centerLat": 45.75,
+                    "centerLon": 11.5,
+                    "pbfSources": ["osmfr:italy/veneto", "geofabrik:slovenia"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    single_clip = clips_dir / "osmfr_italy_veneto.osm.pbf"
+    single_clip.write_bytes(b"pbf-bytes")
+
+    out_path = tmp_path / "out" / "single-test.osm.pbf"
+    result = prp.assemble_region_pbf(
+        region_id="single-test",
+        regions_file=custom_regions,
+        clips_dir=clips_dir,
+        output_path=out_path,
+    )
+    assert result == out_path
+    assert out_path.read_bytes() == b"pbf-bytes"
+
+    try:
+        prp.assemble_region_pbf(
+            region_id="multi-test",
+            regions_file=custom_regions,
+            clips_dir=clips_dir,
+            output_path=tmp_path / "multi-test.osm.pbf",
+        )
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("Expected FileNotFoundError when clip is missing")
+
+
 def test_generate_catalog_preserves_order_and_merges_existing(tmp_path: Path) -> None:
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
@@ -185,65 +287,3 @@ def test_generate_catalog_preserves_order_and_merges_existing(tmp_path: Path) ->
     assert dolomiti["macroArea"] == "Alpi Orientali"
     assert dolomiti["bounds"] == [11.25, 46.0, 12.5, 46.76]
     assert dolomiti["placesUrl"] == "https://example.com/maps/dolomiti-places.json"
-
-
-def test_source_slug_normalizes_and_validates() -> None:
-    assert prp.source_slug("italy/nord-est") == "italy_nord-est"
-    assert prp.source_slug(" /austria/ ") == "austria"
-    try:
-        prp.source_slug("../escape")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Expected ValueError for path traversal source")
-
-
-def test_deduplicate_pbf_handles_three_versions_and_same_version_dups(tmp_path: Path) -> None:
-    osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
-<osm version="0.6" generator="test">
-  <node id="1" version="2" lat="46.500" lon="13.500"/>
-  <node id="1" version="5" lat="46.501" lon="13.501"/>
-  <node id="1" version="3" lat="46.502" lon="13.502"/>
-  <node id="2" version="4" lat="46.503" lon="13.503"/>
-  <node id="2" version="4" lat="46.503" lon="13.503"/>
-</osm>
-"""
-    raw_file = tmp_path / "dups.osm"
-    out_file = tmp_path / "deduped.osm.pbf"
-    raw_file.write_text(osm_xml, encoding="utf-8")
-
-    dropped = prp.deduplicate_pbf(raw_file, out_file)
-    assert dropped == 3
-
-    collector = _CountingCollector()
-    collector.apply_file(str(out_file), locations=False)
-    assert collector.nodes == [(1, 5), (2, 4)]
-
-
-def test_assemble_region_pbf_single_source_and_missing_clip(tmp_path: Path) -> None:
-    clips_dir = tmp_path / "clips"
-    clips_dir.mkdir()
-    single_clip = clips_dir / "italy_nord-est.osm.pbf"
-    single_clip.write_bytes(b"pbf-bytes")
-
-    out_path = tmp_path / "out" / "prealpi-venete.osm.pbf"
-    result = prp.assemble_region_pbf(
-        region_id="prealpi-venete",
-        regions_file=prp.DEFAULT_REGIONS_FILE,
-        clips_dir=clips_dir,
-        output_path=out_path,
-    )
-    assert result == out_path
-    assert out_path.read_bytes() == b"pbf-bytes"
-
-    try:
-        prp.assemble_region_pbf(
-            region_id="dolomiti",
-            regions_file=prp.DEFAULT_REGIONS_FILE,
-            clips_dir=clips_dir,
-            output_path=tmp_path / "dolomiti.osm.pbf",
-        )
-    except FileNotFoundError:
-        pass
-    else:
-        raise AssertionError("Expected FileNotFoundError when clip is missing")

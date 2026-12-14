@@ -17,17 +17,37 @@ import osmium
 
 DEFAULT_REGIONS_FILE = Path(__file__).resolve().parent / "regions.json"
 DEFAULT_PAD_DEG = 0.15
+OSMFR_BASE_URL = "https://download.openstreetmap.fr/extracts/europe"
 GEOFABRIK_BASE_URL = "https://download.geofabrik.de/europe"
 REGION_ID_RE = re.compile(r"^[a-z0-9_-]+$")
-SOURCE_RE = re.compile(r"^[a-z0-9/_-]+$")
+SOURCE_RE = re.compile(r"^(?:osmfr|geofabrik):[a-z0-9/_-]+$")
+
+
+def _parse_source(source: str) -> tuple[str, str]:
+    cleaned = source.strip()
+    if not cleaned or not SOURCE_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid OSM extract source key: {source!r}")
+    provider, subpath = cleaned.split(":", 1)
+    normalized_subpath = subpath.strip("/")
+    if not normalized_subpath:
+        raise ValueError(f"Empty extract subpath in source key: {source!r}")
+    return provider, normalized_subpath
 
 
 def source_slug(source: str) -> str:
-    """Converts a Geofabrik source key (e.g. ``italy/nord-est``) into a safe filename slug."""
-    cleaned = source.strip().strip("/")
-    if not cleaned or not SOURCE_RE.match(cleaned) or ".." in cleaned:
-        raise ValueError(f"Invalid Geofabrik source key: {source!r}")
-    return cleaned.replace("/", "_")
+    """Converts a provider-prefixed source key (e.g. ``osmfr:italy/veneto``) to a safe slug."""
+    provider, subpath = _parse_source(source)
+    return f"{provider}_{subpath.replace('/', '_')}"
+
+
+def source_url(source: str) -> str:
+    """Resolves a provider-prefixed source key to its HTTPS ``-latest.osm.pbf`` download URL."""
+    provider, subpath = _parse_source(source)
+    if provider == "osmfr":
+        return f"{OSMFR_BASE_URL}/{subpath}-latest.osm.pbf"
+    if provider == "geofabrik":
+        return f"{GEOFABRIK_BASE_URL}/{subpath}-latest.osm.pbf"
+    raise ValueError(f"Unsupported provider: {provider!r}")
 
 
 def load_regions(regions_file: Path = DEFAULT_REGIONS_FILE) -> list[dict[str, Any]]:
@@ -59,8 +79,9 @@ def load_regions(regions_file: Path = DEFAULT_REGIONS_FILE) -> list[dict[str, An
         if not isinstance(sources, list) or not sources:
             raise ValueError(f"Region '{region_id}' must define non-empty pbfSources")
         for source in sources:
-            if not isinstance(source, str) or not SOURCE_RE.match(source) or ".." in source:
-                raise ValueError(f"Region '{region_id}' has invalid pbfSource: {source!r}")
+            if not isinstance(source, str):
+                raise ValueError(f"Region '{region_id}' has non-string pbfSource: {source!r}")
+            _parse_source(source)
 
         regions.append(entry)
     return regions
@@ -90,14 +111,6 @@ def pad_bounds(
         min(180.0, max_lon + pad_deg),
         min(90.0, max_lat + pad_deg),
     )
-
-
-def geofabrik_url(source: str) -> str:
-    """Returns the HTTPS Geofabrik daily extract URL for a European sub-region key."""
-    cleaned = source.strip().strip("/")
-    if not cleaned or not SOURCE_RE.match(cleaned) or ".." in cleaned:
-        raise ValueError(f"Invalid Geofabrik source key: {source!r}")
-    return f"{GEOFABRIK_BASE_URL}/{cleaned}-latest.osm.pbf"
 
 
 class _DuplicateVersionScanner(osmium.SimpleHandler):
@@ -200,12 +213,12 @@ def _run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-def _download_geofabrik_extract(source: str, target_path: Path) -> None:
+def _download_extract(source: str, target_path: Path) -> None:
     if target_path.is_file() and target_path.stat().st_size > 0:
         print(f"Reusing existing extract: {target_path}")
         return
-    url = geofabrik_url(source)
-    jitter = random.uniform(0.0, 4.0)
+    url = source_url(source)
+    jitter = random.uniform(0.0, 2.0)
     if jitter > 0:
         time.sleep(jitter)
     print(f"Downloading {url} -> {target_path}")
@@ -220,9 +233,9 @@ def _download_geofabrik_extract(source: str, target_path: Path) -> None:
             "--speed-time",
             "60",
             "--retry",
-            "5",
+            "8",
             "--retry-delay",
-            "10",
+            "15",
             "--retry-all-errors",
             "-A",
             "CrinaleMapBuilder/1.0",
@@ -255,7 +268,7 @@ def clip_source_for_regions(
     work_dir.mkdir(parents=True, exist_ok=True)
     slug = source_slug(source)
     raw_pbf = work_dir / f"raw-{slug}.osm.pbf"
-    _download_geofabrik_extract(source, raw_pbf)
+    _download_extract(source, raw_pbf)
 
     outputs: list[Path] = []
     try:
@@ -357,11 +370,11 @@ def prepare_region_pbf(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare clipped/merged Geofabrik PBF extracts")
+    parser = argparse.ArgumentParser(description="Prepare clipped/merged OSM PBF extracts")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    clip_parser = subparsers.add_parser("clip-source", help="Download one Geofabrik PBF and clip all matching regions")
-    clip_parser.add_argument("--source", required=True, help="Geofabrik Europe sub-region key (e.g. italy/nord-est)")
+    clip_parser = subparsers.add_parser("clip-source", help="Download one OSM extract and clip all matching regions")
+    clip_parser.add_argument("--source", required=True, help="Provider-prefixed source key (e.g. osmfr:italy/veneto)")
     clip_parser.add_argument("--regions-json", required=True, help="JSON array of target region IDs")
     clip_parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
     clip_parser.add_argument("--work-dir", type=Path, required=True)

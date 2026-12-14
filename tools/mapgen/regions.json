@@ -8,7 +8,13 @@
     "bounds": [12.35, 46.05, 14.05, 46.72],
     "centerLat": 46.3900,
     "centerLon": 13.2000,
-    "pbfSources": ["italy/nord-est", "austria", "slovenia"]
+    "pbfSources": [
+      "osmfr:italy/friuli_venezia_giulia",
+      "osmfr:italy/veneto",
+      "osmfr:austria/karnten",
+      "osmfr:austria/tirol",
+      "geofabrik:slovenia"
+    ]
   },
   {
     "id": "dolomiti",
@@ -19,7 +25,13 @@
     "bounds": [11.25, 46.00, 12.50, 46.76],
     "centerLat": 46.4600,
     "centerLon": 11.8800,
-    "pbfSources": ["italy/nord-est", "austria"]
+    "pbfSources": [
+      "osmfr:italy/veneto",
+      "osmfr:italy/trentino_alto_adige",
+      "osmfr:italy/friuli_venezia_giulia",
+      "osmfr:austria/tirol",
+      "osmfr:austria/karnten"
+    ]
   },
   {
     "id": "alto-adige-nord",
@@ -30,7 +42,14 @@
     "bounds": [10.35, 46.62, 12.40, 47.12],
     "centerLat": 46.8700,
     "centerLon": 11.4000,
-    "pbfSources": ["italy/nord-est", "austria", "switzerland"]
+    "pbfSources": [
+      "osmfr:italy/trentino_alto_adige",
+      "osmfr:italy/veneto",
+      "osmfr:italy/lombardia",
+      "osmfr:austria/tirol",
+      "osmfr:austria/salzburg",
+      "osmfr:switzerland/grisons"
+    ]
   },
   {
     "id": "ortles-brenta-garda",
@@ -41,7 +60,12 @@
     "bounds": [10.38, 45.42, 11.35, 46.66],
     "centerLat": 46.0800,
     "centerLon": 10.8800,
-    "pbfSources": ["italy/nord-est", "italy/nord-ovest", "switzerland"]
+    "pbfSources": [
+      "osmfr:italy/trentino_alto_adige",
+      "osmfr:italy/lombardia",
+      "osmfr:italy/veneto",
+      "osmfr:switzerland/grisons"
+    ]
   },
   {
     "id": "prealpi-venete",
@@ -52,7 +76,11 @@
     "bounds": [10.90, 45.65, 12.45, 46.08],
     "centerLat": 45.8700,
     "centerLon": 11.6800,
-    "pbfSources": ["italy/nord-est"]
+    "pbfSources": [
+      "osmfr:italy/veneto",
+      "osmfr:italy/trentino_alto_adige",
+      "osmfr:italy/friuli_venezia_giulia"
+    ]
   },
   {
     "id": "carso-pianura-friulana",
@@ -63,7 +91,12 @@
     "bounds": [12.35, 45.48, 14.05, 46.12],
     "centerLat": 45.8200,
     "centerLon": 13.2500,
-    "pbfSources": ["italy/nord-est", "slovenia", "croatia"]
+    "pbfSources": [
+      "osmfr:italy/friuli_venezia_giulia",
+      "osmfr:italy/veneto",
+      "geofabrik:slovenia",
+      "geofabrik:croatia"
+    ]
   },
   {
     "id": "pianura-veneta-colli",
@@ -74,6 +107,10 @@
     "bounds": [10.85, 45.15, 12.45, 45.72],
     "centerLat": 45.4400,
     "centerLon": 11.7500,
-    "pbfSources": ["italy/nord-est", "italy/nord-ovest"]
+    "pbfSources": [
+      "osmfr:italy/veneto",
+      "osmfr:italy/lombardia",
+      "osmfr:italy/emilia_romagna"
+    ]
   }
 ]

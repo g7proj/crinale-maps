@@ -28,7 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       regions: ${{ steps.select.outputs.regions }}
-      sources: ${{ steps.select.outputs.sources }}
+      osmfr_sources: ${{ steps.select.outputs.osmfr_sources }}
+      has_osmfr: ${{ steps.select.outputs.has_osmfr }}
+      geofabrik_sources: ${{ steps.select.outputs.geofabrik_sources }}
+      has_geofabrik: ${{ steps.select.outputs.has_geofabrik }}
       is_full_build: ${{ steps.select.outputs.is_full_build }}
     steps:
       - name: Checkout repository
@@ -62,21 +65,27 @@ jobs:
               for region_id in selected
               for src in by_id[region_id]["pbfSources"]
           })
+          osmfr_sources = [src for src in sources if src.startswith("osmfr:")]
+          geofabrik_sources = [src for src in sources if src.startswith("geofabrik:")]
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"regions={json.dumps(selected)}\n")
-              fh.write(f"sources={json.dumps(sources)}\n")
+              fh.write(f"osmfr_sources={json.dumps(osmfr_sources)}\n")
+              fh.write(f"has_osmfr={'true' if osmfr_sources else 'false'}\n")
+              fh.write(f"geofabrik_sources={json.dumps(geofabrik_sources)}\n")
+              fh.write(f"has_geofabrik={'true' if geofabrik_sources else 'false'}\n")
               fh.write(f"is_full_build={'true' if is_full else 'false'}\n")
           PY
 
-  clip-source:
+  clip-osmfr:
     needs: prepare-matrix
+    if: needs.prepare-matrix.outputs.has_osmfr == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 9
       matrix:
-        source: ${{ fromJson(needs.prepare-matrix.outputs.sources) }}
+        source: ${{ fromJson(needs.prepare-matrix.outputs.osmfr_sources) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -99,17 +108,62 @@ jobs:
             --work-dir work/raw \
             --out-dir work/clips
 
-      - name: Upload clipped PBF extracts
+      - name: Upload clipped OSM.fr PBF extracts
         uses: actions/upload-artifact@v4
         with:
-          name: clips-${{ strategy.job-index }}
+          name: clips-osmfr-${{ strategy.job-index }}
+          path: work/clips
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  clip-geofabrik:
+    needs: prepare-matrix
+    if: needs.prepare-matrix.outputs.has_geofabrik == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        source: ${{ fromJson(needs.prepare-matrix.outputs.geofabrik_sources) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install osmium-tool and pyosmium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool
+          python3 -m pip install --break-system-packages osmium
+
+      - name: Download and clip ${{ matrix.source }}
+        env:
+          SOURCE: ${{ matrix.source }}
+          REGIONS_JSON: ${{ needs.prepare-matrix.outputs.regions }}
+        run: |
+          python3 tools/mapgen/prepare_region_pbf.py clip-source \
+            --source "${SOURCE}" \
+            --regions-json "${REGIONS_JSON}" \
+            --regions-file tools/mapgen/regions.json \
+            --work-dir work/raw \
+            --out-dir work/clips
+
+      - name: Upload clipped Geofabrik PBF extracts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips-geofabrik-${{ strategy.job-index }}
           path: work/clips
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
   build-region:
-    needs: [prepare-matrix, clip-source]
+    needs: [prepare-matrix, clip-osmfr, clip-geofabrik]
+    if: >-
+      always() &&
+      needs.prepare-matrix.result == 'success' &&
+      (needs.clip-osmfr.result == 'success' || needs.clip-osmfr.result == 'skipped') &&
+      (needs.clip-geofabrik.result == 'success' || needs.clip-geofabrik.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
