@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from prepare_region_pbf import DEFAULT_REGIONS_FILE, load_regions  # noqa: E402
-
+DEFAULT_REGIONS_FILE = Path(__file__).resolve().parent / "regions.json"
 GRAPH_SCHEMA_VERSION = 1
 TERRAIN_SCHEMA_VERSION = 1
+
+
+def _load_regions(regions_file: Path) -> list[dict[str, Any]]:
+    raw = json.loads(regions_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"Expected non-empty JSON list in {regions_file}")
+    return raw
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -104,7 +108,7 @@ def build_catalog(
     existing_catalog: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Builds the ordered catalog list from ``dist_dir`` and optional ``existing_catalog``."""
-    regions = load_regions(regions_file)
+    regions = _load_regions(regions_file)
     existing_by_id = _load_existing_catalog(existing_catalog)
     base_url = base_download_url.rstrip("/")
 
