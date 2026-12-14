@@ -1,0 +1,79 @@
+[
+  {
+    "id": "alpi-giulie-carniche",
+    "displayName": "Alpi Giulie & Carniche",
+    "macroArea": "Alpi Orientali",
+    "area": "Carnia, Giulie, Dolomiti Friulane, Triglav & Carinzia",
+    "format": "PMTILES",
+    "bounds": [12.35, 46.05, 14.05, 46.72],
+    "centerLat": 46.3900,
+    "centerLon": 13.2000,
+    "pbfSources": ["italy/nord-est", "austria", "slovenia"]
+  },
+  {
+    "id": "dolomiti",
+    "displayName": "Dolomiti",
+    "macroArea": "Alpi Orientali",
+    "area": "Cortina, Bellunese, Sella, Marmolada, Pale, Catinaccio & Pusteria",
+    "format": "PMTILES",
+    "bounds": [11.25, 46.00, 12.50, 46.76],
+    "centerLat": 46.4600,
+    "centerLon": 11.8800,
+    "pbfSources": ["italy/nord-est", "austria"]
+  },
+  {
+    "id": "alto-adige-nord",
+    "displayName": "Alto Adige Nord & Alpi di Confine",
+    "macroArea": "Alpi Orientali",
+    "area": "Venosta, Tessa, Breonie, Aurine, Tirolo & Val Müstair",
+    "format": "PMTILES",
+    "bounds": [10.35, 46.62, 12.40, 47.12],
+    "centerLat": 46.8700,
+    "centerLon": 11.4000,
+    "pbfSources": ["italy/nord-est", "austria", "switzerland"]
+  },
+  {
+    "id": "ortles-brenta-garda",
+    "displayName": "Ortles, Brenta & Garda",
+    "macroArea": "Alpi Orientali",
+    "area": "Ortles-Cevedale, Adamello, Dolomiti di Brenta, Trento & Lago di Garda",
+    "format": "PMTILES",
+    "bounds": [10.38, 45.42, 11.35, 46.66],
+    "centerLat": 46.0800,
+    "centerLon": 10.8800,
+    "pbfSources": ["italy/nord-est", "italy/nord-ovest", "switzerland"]
+  },
+  {
+    "id": "prealpi-venete",
+    "displayName": "Prealpi Venete",
+    "macroArea": "Alpi Orientali",
+    "area": "Asiago, Monte Grappa, Pasubio, Lessinia, Cansiglio & Pedemontana",
+    "format": "PMTILES",
+    "bounds": [10.90, 45.65, 12.45, 46.08],
+    "centerLat": 45.8700,
+    "centerLon": 11.6800,
+    "pbfSources": ["italy/nord-est"]
+  },
+  {
+    "id": "carso-pianura-friulana",
+    "displayName": "Carso, Collio & Pianura Friulana",
+    "macroArea": "Colline, Pianura & Costa",
+    "area": "Carso Triestino e Sloveno, Collio, Udine, Pordenone & Costa",
+    "format": "PMTILES",
+    "bounds": [12.35, 45.48, 14.05, 46.12],
+    "centerLat": 45.8200,
+    "centerLon": 13.2500,
+    "pbfSources": ["italy/nord-est", "slovenia", "croatia"]
+  },
+  {
+    "id": "pianura-veneta-colli",
+    "displayName": "Pianura Veneta, Euganei & Berici",
+    "macroArea": "Colline, Pianura & Costa",
+    "area": "Colli Euganei e Berici, Montello, Verona, Vicenza, Padova, Treviso & Venezia",
+    "format": "PMTILES",
+    "bounds": [10.85, 45.15, 12.45, 45.72],
+    "centerLat": 45.4400,
+    "centerLon": 11.7500,
+    "pbfSources": ["italy/nord-est", "italy/nord-ovest"]
+  }
+]

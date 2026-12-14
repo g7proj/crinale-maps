@@ -80,15 +80,17 @@ def test_build_terrain_mbtiles_writes_valid_png_tiles(tmp_path: Path) -> None:
 
 
 def test_generate_catalog_includes_terrain_fields(tmp_path: Path) -> None:
-    base_pm = tmp_path / "friuli-venezia-giulia.pmtiles"
-    terrain_pm = tmp_path / "friuli-venezia-giulia-terrain.pmtiles"
+    base_pm = tmp_path / "alpi-giulie-carniche.pmtiles"
+    terrain_pm = tmp_path / "alpi-giulie-carniche-terrain.pmtiles"
     base_pm.write_bytes(b"base")
     terrain_pm.write_bytes(b"terrain")
 
     entries = gc.build_catalog(tmp_path, "https://example.com/maps")
     assert len(entries) == 1
     entry = entries[0]
-    assert entry["terrainUrl"] == "https://example.com/maps/friuli-venezia-giulia-terrain.pmtiles"
+    assert entry["macroArea"] == "Alpi Orientali"
+    assert entry["bounds"] == [12.35, 46.05, 14.05, 46.72]
+    assert entry["terrainUrl"] == "https://example.com/maps/alpi-giulie-carniche-terrain.pmtiles"
     assert len(entry["terrainSha256"]) == 64
     assert entry["terrainSizeBytes"] == 7
     assert entry["terrainSchemaVersion"] == gc.TERRAIN_SCHEMA_VERSION

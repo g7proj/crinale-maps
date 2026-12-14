@@ -4,14 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: Region extract to build
+        description: Region sector to build
         required: true
-        default: friuli-venezia-giulia
+        default: all
         type: choice
         options:
-          - friuli-venezia-giulia
-          - dolomiti-bellunesi
           - all
+          - alpi-giulie-carniche
+          - dolomiti
+          - alto-adige-nord
+          - ortles-brenta-garda
+          - prealpi-venete
+          - carso-pianura-friulana
+          - pianura-veneta-colli
   schedule:
     - cron: '0 3 1 * *'
 
@@ -19,8 +24,54 @@ permissions:
   contents: write
 
 jobs:
-  build-maps:
+  prepare-matrix:
     runs-on: ubuntu-latest
+    outputs:
+      regions: ${{ steps.select.outputs.regions }}
+      is_full_build: ${{ steps.select.outputs.is_full_build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --break-system-packages osmium numpy pillow pytest
+
+      - name: Test map tooling
+        run: python3 -m pytest -q tools/mapgen/tests
+
+      - name: Select region build matrix
+        id: select
+        env:
+          INPUT_REGION: ${{ inputs.region || 'all' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          regions = json.loads(Path("tools/mapgen/regions.json").read_text(encoding="utf-8"))
+          all_ids = [r["id"] for r in regions]
+          is_full = os.environ["EVENT_NAME"] == "schedule" or os.environ["INPUT_REGION"] == "all"
+          selected = all_ids if is_full else [os.environ["INPUT_REGION"]]
+
+          for region_id in selected:
+              if region_id not in all_ids:
+                  raise SystemExit(f"Unknown region id: {region_id}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"regions={json.dumps(selected)}\n")
+              fh.write(f"is_full_build={'true' if is_full else 'false'}\n")
+          PY
+
+  build-region:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        region: ${{ fromJson(needs.prepare-matrix.outputs.regions) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,7 +79,7 @@ jobs:
       - name: Install osmium, GDAL, Python libs, and go-pmtiles
         run: |
           sudo apt-get update
-          sudo apt-get install -y gdal-bin
+          sudo apt-get install -y gdal-bin osmium-tool
           python3 -m pip install --break-system-packages osmium numpy pillow
           curl -fL --retry 3 \
             -o /tmp/go-pmtiles.tar.gz \
@@ -38,35 +89,36 @@ jobs:
           rm -f /tmp/go-pmtiles.tar.gz /tmp/pmtiles
           pmtiles version
 
-      - name: Test map tooling
-        run: |
-          python3 -m pip install --break-system-packages pytest
-          python3 -m pytest -q tools/mapgen/tests
-
       - name: Prepare directories
         run: mkdir -p dist-maps sources work dem-cache
 
-      - name: Download Geofabrik Nord-Est OSM extract
+      - name: Build ${{ matrix.region }} offline map package
+        env:
+          REGION: ${{ matrix.region }}
         run: |
-          curl -fL --retry 3 -A "CrinaleMapBuilder/1.0" \
-            -o sources/nord-est-latest.osm.pbf \
-            "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
+          BOUNDS=$(python3 -c '
+          import json, os
+          regions = json.loads(open("tools/mapgen/regions.json", encoding="utf-8").read())
+          match = next(r for r in regions if r["id"] == os.environ["REGION"])
+          print(",".join(str(x) for x in match["bounds"]))
+          ')
+          echo "Building region=${REGION} bounds=${BOUNDS}"
 
-      - name: Build Friuli-Venezia Giulia PMTiles and Places Index
-        if: inputs.region == 'friuli-venezia-giulia' || inputs.region == 'all' || github.event_name == 'schedule'
-        run: |
-          REGION="friuli-venezia-giulia"
-          BOUNDS="12.30,45.55,13.95,46.68"
-          sudo rm -rf work/*
+          python3 tools/mapgen/prepare_region_pbf.py \
+            --region "${REGION}" \
+            --regions-file tools/mapgen/regions.json \
+            --work-dir work/pbf \
+            --output "sources/${REGION}.osm.pbf"
+          rm -rf work/pbf
 
           python3 tools/mapgen/extract_hiking_and_places.py \
-            --pbf sources/nord-est-latest.osm.pbf \
+            --pbf "sources/${REGION}.osm.pbf" \
             --bounds "${BOUNDS}" \
             --hiking-out work/hiking_trails.geojson \
             --places-out "dist-maps/${REGION}-places.json"
 
           python3 tools/mapgen/build_trail_graph.py \
-            --pbf sources/nord-est-latest.osm.pbf \
+            --pbf "sources/${REGION}.osm.pbf" \
             --bounds "${BOUNDS}" \
             --region-id "${REGION}" \
             --places "dist-maps/${REGION}-places.json" \
@@ -89,7 +141,7 @@ jobs:
             -v "${{ github.workspace }}/sources:/data/sources" \
             -v "${{ github.workspace }}/work:/data/work" \
             ghcr.io/onthegomap/planetiler:latest \
-            --osm-path=/data/sources/nord-est-latest.osm.pbf \
+            --osm-path="/data/sources/${REGION}.osm.pbf" \
             --bounds="${BOUNDS}" \
             --download \
             --maxzoom=14 \
@@ -131,101 +183,97 @@ jobs:
           pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"
           pmtiles show "dist-maps/${REGION}.pmtiles"
 
-      - name: Build Dolomiti PMTiles and Places Index
-        if: inputs.region == 'dolomiti-bellunesi' || inputs.region == 'all'
+      - name: Upload built region artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: map-${{ matrix.region }}
+          path: dist-maps/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-catalog:
+    needs: [prepare-matrix, build-region]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built region artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: map-*
+          path: dist-maps
+          merge-multiple: true
+
+      - name: Fetch existing catalog for partial build
+        if: needs.prepare-matrix.outputs.is_full_build != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REGION="dolomiti-bellunesi"
-          BOUNDS="11.65,46.10,12.45,46.75"
-          sudo rm -rf work/*
-
-          python3 tools/mapgen/extract_hiking_and_places.py \
-            --pbf sources/nord-est-latest.osm.pbf \
-            --bounds "${BOUNDS}" \
-            --hiking-out work/hiking_trails.geojson \
-            --places-out "dist-maps/${REGION}-places.json"
-
-          python3 tools/mapgen/build_trail_graph.py \
-            --pbf sources/nord-est-latest.osm.pbf \
-            --bounds "${BOUNDS}" \
-            --region-id "${REGION}" \
-            --places "dist-maps/${REGION}-places.json" \
-            --dem-cache dem-cache \
-            --output "dist-maps/${REGION}-graph.sqlite"
-
-          python3 tools/mapgen/build_contours.py \
-            --bounds "${BOUNDS}" \
-            --dem-cache dem-cache \
-            --output work/contours.geojson
-
-          python3 tools/mapgen/build_terrain.py \
-            --bounds "${BOUNDS}" \
-            --dem-cache dem-cache \
-            --region-id "${REGION}" \
-            --output "work/${REGION}-terrain.mbtiles"
-          pmtiles convert "work/${REGION}-terrain.mbtiles" "dist-maps/${REGION}-terrain.pmtiles"
-
-          docker run --rm --network=host \
-            -v "${{ github.workspace }}/sources:/data/sources" \
-            -v "${{ github.workspace }}/work:/data/work" \
-            ghcr.io/onthegomap/planetiler:latest \
-            --osm-path=/data/sources/nord-est-latest.osm.pbf \
-            --bounds="${BOUNDS}" \
-            --download \
-            --maxzoom=14 \
-            --output="/data/work/${REGION}-base.mbtiles" \
-            --force
-
-          docker run --rm --network=host \
-            -v "${{ github.workspace }}/work:/data/work" \
-            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
-            ghcr.io/onthegomap/planetiler:latest \
-            generate-custom \
-            --schema=/data/config/hiking_trails.yml \
-            --bounds="${BOUNDS}" \
-            --maxzoom=14 \
-            --output="/data/work/${REGION}-hiking.mbtiles" \
-            --force
-
-          docker run --rm --network=host \
-            -v "${{ github.workspace }}/work:/data/work" \
-            -v "${{ github.workspace }}/tools/mapgen:/data/config" \
-            ghcr.io/onthegomap/planetiler:latest \
-            generate-custom \
-            --schema=/data/config/contours.yml \
-            --bounds="${BOUNDS}" \
-            --maxzoom=14 \
-            --output="/data/work/${REGION}-contours.mbtiles" \
-            --force
-
-          sudo chown -R "$(id -u):$(id -g)" work
-          python3 tools/mapgen/merge_mbtiles.py \
-            --base "work/${REGION}-base.mbtiles" \
-            --overlay "work/${REGION}-hiking.mbtiles" \
-            --output "work/${REGION}-with-hiking.mbtiles"
-          python3 tools/mapgen/merge_mbtiles.py \
-            --base "work/${REGION}-with-hiking.mbtiles" \
-            --overlay "work/${REGION}-contours.mbtiles" \
-            --output "work/${REGION}-merged.mbtiles"
-
-          pmtiles convert "work/${REGION}-merged.mbtiles" "dist-maps/${REGION}.pmtiles"
-          pmtiles show "dist-maps/${REGION}.pmtiles"
+          gh release download maps-latest -p catalog.json -O existing-catalog.json || true
 
       - name: Generate catalog.json with SHA-256 checksums
         run: |
+          EXISTING_ARG=""
+          if [ -s existing-catalog.json ]; then
+            EXISTING_ARG="--existing-catalog existing-catalog.json"
+          fi
           python3 tools/mapgen/generate_catalog.py \
             --dist-dir dist-maps \
             --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            --regions-file tools/mapgen/regions.json \
+            ${EXISTING_ARG} \
             --output dist-maps/catalog.json
           cat dist-maps/catalog.json
 
       - name: Publish maps-latest GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
         run: |
           if gh release view maps-latest >/dev/null 2>&1; then
-            gh release upload maps-latest dist-maps/* --clobber
+            map_assets=()
+            for f in dist-maps/*; do
+              if [ "$(basename "$f")" != "catalog.json" ]; then
+                map_assets+=("$f")
+              fi
+            done
+            if [ ${#map_assets[@]} -gt 0 ]; then
+              gh release upload maps-latest "${map_assets[@]}" --clobber
+            fi
+            gh release upload maps-latest dist-maps/catalog.json --clobber
           else
             gh release create maps-latest dist-maps/* \
               --title "Crinale Offline Maps (Latest)" \
-              --notes "Automated OpenStreetMap PMTiles packages with CAI/SAC hiking trails and offline places index."
+              --notes "Automated OpenStreetMap PMTiles packages with CAI/SAC hiking trails, contours, trail graph, terrain DEM, and offline places index."
+          fi
+
+          if [ "${IS_FULL_BUILD}" = "true" ]; then
+            python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          catalog = json.loads(Path("dist-maps/catalog.json").read_text(encoding="utf-8"))
+          keep = {"catalog.json"}
+          for entry in catalog:
+              for key in ("downloadUrl", "placesUrl", "graphUrl", "terrainUrl"):
+                  url = entry.get(key)
+                  if url:
+                      keep.add(Path(urlparse(url).path).name)
+
+          raw = subprocess.check_output(
+              ["gh", "release", "view", "maps-latest", "--json", "assets"],
+              text=True,
+          )
+          assets = [a["name"] for a in json.loads(raw).get("assets", [])]
+          for asset in assets:
+              if asset not in keep:
+                  print(f"Pruning obsolete asset: {asset}")
+                  subprocess.run(
+                      ["gh", "release", "delete-asset", "maps-latest", asset, "--yes"],
+                      check=True,
+                  )
+          PY
           fi

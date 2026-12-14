@@ -1,0 +1,187 @@
+"""Unit tests for region manifest validation, PBF preparation, and catalog generation."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+import osmium
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import generate_catalog as gc  # noqa: E402
+import prepare_region_pbf as prp  # noqa: E402
+
+
+class _CountingCollector(osmium.SimpleHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[tuple[int, int]] = []
+        self.ways: list[tuple[int, int]] = []
+        self.relations: list[tuple[int, int]] = []
+
+    def node(self, n) -> None:
+        self.nodes.append((n.id, n.version))
+
+    def way(self, w) -> None:
+        self.ways.append((w.id, w.version))
+
+    def relation(self, r) -> None:
+        self.relations.append((r.id, r.version))
+
+
+def test_regions_manifest_is_valid() -> None:
+    regions = prp.load_regions()
+    assert len(regions) == 7
+
+    id_re = re.compile(r"^[a-z0-9_-]+$")
+    ids: list[str] = []
+    for entry in regions:
+        region_id = entry["id"]
+        assert id_re.match(region_id)
+        ids.append(region_id)
+        assert isinstance(entry["displayName"], str) and entry["displayName"].strip()
+        assert isinstance(entry["macroArea"], str) and entry["macroArea"].strip()
+        assert isinstance(entry["area"], str) and entry["area"].strip()
+        assert entry["format"] in {"PMTILES", "MBTILES"}
+        min_lon, min_lat, max_lon, max_lat = entry["bounds"]
+        assert -180.0 <= min_lon < max_lon <= 180.0
+        assert -90.0 <= min_lat < max_lat <= 90.0
+        assert min_lat <= entry["centerLat"] <= max_lat
+        assert min_lon <= entry["centerLon"] <= max_lon
+        assert isinstance(entry["pbfSources"], list) and len(entry["pbfSources"]) >= 1
+
+    assert len(ids) == len(set(ids))
+
+
+def test_pad_bounds_clamps_to_wgs84() -> None:
+    assert prp.pad_bounds([12.0, 46.0, 13.0, 47.0], pad_deg=0.15) == (11.85, 45.85, 13.15, 47.15)
+    assert prp.pad_bounds([-179.95, -89.95, 179.95, 89.95], pad_deg=0.2) == (-180.0, -90.0, 180.0, 90.0)
+
+
+def test_geofabrik_url_formats_europe_subpath() -> None:
+    assert (
+        prp.geofabrik_url("italy/nord-est")
+        == "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
+    )
+    assert prp.geofabrik_url("slovenia") == "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf"
+
+
+def test_deduplicate_pbf_keeps_highest_version(tmp_path: Path) -> None:
+    osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="2" timestamp="2026-01-01T00:00:00Z" lat="46.500" lon="13.500"/>
+  <node id="1" version="5" timestamp="2026-01-02T00:00:00Z" lat="46.501" lon="13.501"/>
+  <node id="2" version="1" timestamp="2026-01-01T00:00:00Z" lat="46.502" lon="13.502"/>
+  <way id="10" version="1" timestamp="2026-01-01T00:00:00Z">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="path"/>
+  </way>
+  <way id="10" version="3" timestamp="2026-01-02T00:00:00Z">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="path"/><tag k="name" v="Updated"/>
+  </way>
+</osm>
+"""
+    raw_file = tmp_path / "merged.osm"
+    out_file = tmp_path / "clean.osm.pbf"
+    raw_file.write_text(osm_xml, encoding="utf-8")
+
+    dropped = prp.deduplicate_pbf(raw_file, out_file)
+    assert dropped == 2
+
+    collector = _CountingCollector()
+    collector.apply_file(str(out_file), locations=False)
+    assert collector.nodes == [(1, 5), (2, 1)]
+    assert collector.ways == [(10, 3)]
+
+
+def test_deduplicate_pbf_fast_path_when_no_duplicates(tmp_path: Path) -> None:
+    osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="1" lat="46.500" lon="13.500"/>
+  <node id="2" version="1" lat="46.502" lon="13.502"/>
+  <way id="10" version="1"><nd ref="1"/><nd ref="2"/></way>
+</osm>
+"""
+    raw_file = tmp_path / "unique.osm.pbf"
+    out_file = tmp_path / "final.osm.pbf"
+    source_xml = tmp_path / "source.osm"
+    source_xml.write_text(osm_xml, encoding="utf-8")
+    writer = osmium.SimpleWriter(str(raw_file))
+    try:
+        class _Copy(osmium.SimpleHandler):
+            def node(self, n):
+                writer.add_node(n)
+
+            def way(self, w):
+                writer.add_way(w)
+
+        _Copy().apply_file(str(source_xml), locations=False)
+    finally:
+        writer.close()
+
+    dropped = prp.deduplicate_pbf(raw_file, out_file)
+    assert dropped == 0
+    assert out_file.is_file()
+    collector = _CountingCollector()
+    collector.apply_file(str(out_file), locations=False)
+    assert collector.nodes == [(1, 1), (2, 1)]
+    assert collector.ways == [(10, 1)]
+
+
+def test_generate_catalog_preserves_order_and_merges_existing(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "dolomiti.pmtiles").write_bytes(b"dolomiti-map")
+    (dist_dir / "dolomiti-places.json").write_text("[]", encoding="utf-8")
+
+    existing_catalog_path = tmp_path / "existing.json"
+    existing_catalog_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "friuli-venezia-giulia",
+                    "displayName": "Old FVG",
+                    "area": "Old",
+                    "format": "PMTILES",
+                    "downloadUrl": "https://example.com/maps/friuli-venezia-giulia.pmtiles",
+                    "sha256Checksum": "0" * 64,
+                    "estimatedSizeBytes": 123,
+                    "centerLat": 46.25,
+                    "centerLon": 13.10,
+                },
+                {
+                    "id": "alpi-giulie-carniche",
+                    "displayName": "Stale Title",
+                    "area": "Stale Area",
+                    "format": "PMTILES",
+                    "downloadUrl": "https://example.com/maps/alpi-giulie-carniche.pmtiles",
+                    "sha256Checksum": "1" * 64,
+                    "estimatedSizeBytes": 999,
+                    "centerLat": 46.0,
+                    "centerLon": 13.0,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    entries = gc.build_catalog(
+        dist_dir=dist_dir,
+        base_download_url="https://example.com/maps",
+        existing_catalog=existing_catalog_path,
+    )
+    assert [e["id"] for e in entries] == ["alpi-giulie-carniche", "dolomiti"]
+
+    giulie, dolomiti = entries
+    assert giulie["displayName"] == "Alpi Giulie & Carniche"
+    assert giulie["macroArea"] == "Alpi Orientali"
+    assert giulie["bounds"] == [12.35, 46.05, 14.05, 46.72]
+    assert giulie["sha256Checksum"] == "1" * 64
+
+    assert dolomiti["macroArea"] == "Alpi Orientali"
+    assert dolomiti["bounds"] == [11.25, 46.0, 12.5, 46.76]
+    assert dolomiti["placesUrl"] == "https://example.com/maps/dolomiti-places.json"

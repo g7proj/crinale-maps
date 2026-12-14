@@ -5,27 +5,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prepare_region_pbf import DEFAULT_REGIONS_FILE, load_regions  # noqa: E402
 
 GRAPH_SCHEMA_VERSION = 1
 TERRAIN_SCHEMA_VERSION = 1
-
-REGION_METADATA = {
-    "friuli-venezia-giulia": {
-        "displayName": "Friuli-Venezia Giulia",
-        "area": "Alpi Carniche, Giulie & Dolomiti Friulane",
-        "format": "PMTILES",
-        "centerLat": 46.2500,
-        "centerLon": 13.1000,
-    },
-    "dolomiti-bellunesi": {
-        "displayName": "Dolomiti & Bellunese",
-        "area": "Veneto / Trentino-Alto Adige",
-        "format": "PMTILES",
-        "centerLat": 46.5230,
-        "centerLon": 12.0150,
-    },
-}
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -36,43 +24,98 @@ def compute_sha256(file_path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_catalog(dist_dir: Path, base_download_url: str) -> list[dict]:
-    entries = []
-    base = base_download_url.rstrip("/")
-    for file_path in sorted(dist_dir.iterdir()):
-        if not file_path.is_file() or file_path.suffix not in {".pmtiles", ".mbtiles"}:
-            continue
-        region_id = file_path.stem
-        meta = REGION_METADATA.get(region_id)
-        if meta is None:
-            continue
-        entry = {
-            "id": region_id,
-            "displayName": meta["displayName"],
-            "area": meta["area"],
-            "format": meta["format"],
-            "downloadUrl": f"{base}/{file_path.name}",
-            "sha256Checksum": compute_sha256(file_path),
-            "estimatedSizeBytes": file_path.stat().st_size,
-            "centerLat": meta["centerLat"],
-            "centerLon": meta["centerLon"],
-        }
-        places_file = dist_dir / f"{region_id}-places.json"
-        if places_file.is_file():
-            entry["placesUrl"] = f"{base}/{places_file.name}"
-        graph_file = dist_dir / f"{region_id}-graph.sqlite"
-        if graph_file.is_file():
-            entry["graphUrl"] = f"{base}/{graph_file.name}"
-            entry["graphSha256"] = compute_sha256(graph_file)
-            entry["graphSizeBytes"] = graph_file.stat().st_size
-            entry["graphSchemaVersion"] = GRAPH_SCHEMA_VERSION
-        terrain_file = dist_dir / f"{region_id}-terrain.pmtiles"
-        if terrain_file.is_file():
-            entry["terrainUrl"] = f"{base}/{terrain_file.name}"
-            entry["terrainSha256"] = compute_sha256(terrain_file)
-            entry["terrainSizeBytes"] = terrain_file.stat().st_size
-            entry["terrainSchemaVersion"] = TERRAIN_SCHEMA_VERSION
-        entries.append(entry)
+def _find_base_map_file(dist_dir: Path, region_id: str, expected_format: str) -> Path | None:
+    preferred_ext = ".mbtiles" if expected_format.upper() == "MBTILES" else ".pmtiles"
+    fallback_ext = ".pmtiles" if preferred_ext == ".mbtiles" else ".mbtiles"
+    for ext in (preferred_ext, fallback_ext):
+        candidate = dist_dir / f"{region_id}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _build_entry_from_dist(
+    dist_dir: Path,
+    base_url: str,
+    meta: dict[str, Any],
+    file_path: Path,
+) -> dict[str, Any]:
+    region_id = meta["id"]
+    entry: dict[str, Any] = {
+        "id": region_id,
+        "displayName": meta["displayName"],
+        "macroArea": meta["macroArea"],
+        "area": meta["area"],
+        "format": meta["format"],
+        "downloadUrl": f"{base_url}/{file_path.name}",
+        "sha256Checksum": compute_sha256(file_path),
+        "estimatedSizeBytes": file_path.stat().st_size,
+        "bounds": [float(v) for v in meta["bounds"]],
+        "centerLat": float(meta["centerLat"]),
+        "centerLon": float(meta["centerLon"]),
+    }
+    places_file = dist_dir / f"{region_id}-places.json"
+    if places_file.is_file():
+        entry["placesUrl"] = f"{base_url}/{places_file.name}"
+    graph_file = dist_dir / f"{region_id}-graph.sqlite"
+    if graph_file.is_file():
+        entry["graphUrl"] = f"{base_url}/{graph_file.name}"
+        entry["graphSha256"] = compute_sha256(graph_file)
+        entry["graphSizeBytes"] = graph_file.stat().st_size
+        entry["graphSchemaVersion"] = GRAPH_SCHEMA_VERSION
+    terrain_file = dist_dir / f"{region_id}-terrain.pmtiles"
+    if terrain_file.is_file():
+        entry["terrainUrl"] = f"{base_url}/{terrain_file.name}"
+        entry["terrainSha256"] = compute_sha256(terrain_file)
+        entry["terrainSizeBytes"] = terrain_file.stat().st_size
+        entry["terrainSchemaVersion"] = TERRAIN_SCHEMA_VERSION
+    return entry
+
+
+def _refresh_existing_entry(existing: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+    refreshed = dict(existing)
+    refreshed["id"] = meta["id"]
+    refreshed["displayName"] = meta["displayName"]
+    refreshed["macroArea"] = meta["macroArea"]
+    refreshed["area"] = meta["area"]
+    refreshed["bounds"] = [float(v) for v in meta["bounds"]]
+    refreshed["centerLat"] = float(meta["centerLat"])
+    refreshed["centerLon"] = float(meta["centerLon"])
+    return refreshed
+
+
+def _load_existing_catalog(existing_catalog: Path | None) -> dict[str, dict[str, Any]]:
+    if existing_catalog is None or not existing_catalog.is_file():
+        return {}
+    raw = json.loads(existing_catalog.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            result[item["id"]] = item
+    return result
+
+
+def build_catalog(
+    dist_dir: Path,
+    base_download_url: str,
+    regions_file: Path = DEFAULT_REGIONS_FILE,
+    existing_catalog: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Builds the ordered catalog list from ``dist_dir`` and optional ``existing_catalog``."""
+    regions = load_regions(regions_file)
+    existing_by_id = _load_existing_catalog(existing_catalog)
+    base_url = base_download_url.rstrip("/")
+
+    entries: list[dict[str, Any]] = []
+    for meta in regions:
+        region_id = meta["id"]
+        file_path = _find_base_map_file(dist_dir, region_id, meta.get("format", "PMTILES"))
+        if file_path is not None:
+            entries.append(_build_entry_from_dist(dist_dir, base_url, meta, file_path))
+        elif region_id in existing_by_id:
+            entries.append(_refresh_existing_entry(existing_by_id[region_id], meta))
     return entries
 
 
@@ -82,9 +125,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build Crinale offline map catalog.json")
     parser.add_argument("--dist-dir", type=Path, required=True)
     parser.add_argument("--base-url", type=str, required=True)
+    parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
+    parser.add_argument("--existing-catalog", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    catalog = build_catalog(args.dist_dir, args.base_url)
+    catalog = build_catalog(
+        dist_dir=args.dist_dir,
+        base_download_url=args.base_url,
+        regions_file=args.regions_file,
+        existing_catalog=args.existing_catalog,
+    )
     args.output.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(catalog)} region(s) to {args.output}")
