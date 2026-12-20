@@ -1,0 +1,189 @@
+name: Upgrade Native Alpine Terrain
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maps-latest-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      regions: ${{ steps.select.outputs.regions }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python test dependencies
+        run: python3 -m pip install --break-system-packages osmium numpy pillow rasterio pmtiles==3.8.2 pytest
+      - name: Test map tooling
+        run: python3 -m pytest -q tools/mapgen/tests
+      - name: Select native HD regions
+        id: select
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          regions = json.loads(Path("tools/mapgen/regions.json").read_text())
+          selected = [r["id"] for r in regions if r.get("nativeTerrainHd")]
+          if not selected:
+              raise SystemExit("No native HD regions configured")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"regions={json.dumps(selected)}\n")
+          PY
+      - name: Snapshot published catalog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download maps-latest -p catalog.json -D current
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog-snapshot
+          path: current/catalog.json
+          if-no-files-found: error
+          retention-days: 7
+
+  build-terrain:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        region: ${{ fromJson(needs.prepare.outputs.regions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install terrain tooling
+        run: python3 -m pip install --break-system-packages osmium numpy pillow rasterio pmtiles==3.8.2
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-snapshot
+          path: current
+      - name: Download and upgrade published terrain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGION: ${{ matrix.region }}
+        run: |
+          ASSET=$(python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          region = os.environ["REGION"]
+          catalog = json.loads(Path("current/catalog.json").read_text())
+          entry = next(e for e in catalog if e["id"] == region)
+          prefix = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/releases/download/maps-latest/'
+          url = entry["terrainUrl"]
+          if not url.startswith(prefix):
+              raise SystemExit("Unexpected terrain asset origin")
+          asset = url.removeprefix(prefix)
+          if not re.fullmatch(re.escape(region) + r"-terrain(?:-[0-9a-f]{64})?\.pmtiles", asset):
+              raise SystemExit("Unexpected terrain asset name")
+          print(asset)
+          PY
+          )
+          gh release download maps-latest -p "${ASSET}" -D current
+          python3 tools/mapgen/upgrade_terrain.py \
+            --region "${REGION}" \
+            --archive "current/${ASSET}" \
+            --catalog current/catalog.json \
+            --source-cache native-dem \
+            --output "dist-maps/${REGION}-terrain.pmtiles"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: terrain-map-${{ matrix.region }}
+          path: dist-maps/*-terrain.pmtiles
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build-terrain]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-snapshot
+          path: current
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: terrain-map-*
+          path: dist-maps
+          merge-multiple: true
+      - name: Verify the catalog snapshot and replace terrain metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGIONS: ${{ needs.prepare.outputs.regions }}
+        run: |
+          gh release download maps-latest -p catalog.json -D latest
+          cmp current/catalog.json latest/catalog.json
+          python3 tools/mapgen/generate_catalog.py \
+            --dist-dir dist-maps \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            --existing-catalog current/catalog.json \
+            --output dist-maps/catalog.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          selected = set(json.loads(os.environ["REGIONS"]))
+          updates = {p.name.removesuffix("-terrain.pmtiles") for p in Path("dist-maps").glob("*-terrain.pmtiles")}
+          if updates != selected:
+              raise SystemExit(f"Unexpected terrain assets: {updates}")
+          before = {e["id"]: e for e in json.loads(Path("current/catalog.json").read_text())}
+          after = {e["id"]: e for e in json.loads(Path("dist-maps/catalog.json").read_text())}
+          if before.keys() != after.keys():
+              raise SystemExit("Catalog region set changed")
+          terrain_fields = {"terrainUrl", "terrainSha256", "terrainSizeBytes", "terrainSchemaVersion", "terrainMaxZoom"}
+          for region, entry in after.items():
+              changed = {key for key in before[region].keys() | entry.keys() if before[region].get(key) != entry.get(key)}
+              if changed - (terrain_fields if region in selected else set()):
+                  raise SystemExit(f"Unexpected catalog update for {region}: {changed}")
+              if region in selected and entry.get("terrainMaxZoom") != 13:
+                  raise SystemExit(f"Missing z13 terrain for {region}")
+          publication = Path("publication")
+          publication.mkdir()
+          for region in selected:
+              entry = after[region]
+              asset = f'{region}-terrain-{entry["terrainSha256"]}.pmtiles'
+              Path(f"dist-maps/{region}-terrain.pmtiles").rename(publication / asset)
+              entry["terrainUrl"] = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/releases/download/maps-latest/{asset}'
+          (publication / "catalog.json").write_text(json.dumps(list(after.values()), indent=2) + "\n")
+          PY
+      - name: Upload and verify immutable terrain assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/maps-latest" > release.json
+          for file in publication/*.pmtiles; do
+            asset=$(basename "$file")
+            if ! jq -e --arg asset "$asset" '.assets[] | select(.name == $asset)' release.json >/dev/null; then
+              gh release upload maps-latest "$file"
+            fi
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/maps-latest" > release.json
+          mkdir -p verified
+          for file in publication/*.pmtiles; do
+            asset=$(basename "$file")
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            if ! jq -e --arg asset "$asset" --arg digest "sha256:$digest" \
+                '.assets[] | select(.name == $asset and .digest == $digest and .state == "uploaded")' release.json >/dev/null; then
+              gh release download maps-latest -p "$asset" -D verified
+              echo "$digest  verified/$asset" | sha256sum --check
+            fi
+          done
+      - name: Publish catalog after verifying all terrain assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release upload maps-latest publication/catalog.json --clobber; then
+            gh release upload maps-latest current/catalog.json --clobber
+            exit 1
+          fi
+          if ! gh release download maps-latest -p catalog.json -D verified-catalog || \
+              ! cmp publication/catalog.json verified-catalog/catalog.json; then
+            gh release upload maps-latest current/catalog.json --clobber
+            exit 1
+          fi

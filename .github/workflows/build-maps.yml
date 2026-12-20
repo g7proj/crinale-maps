@@ -29,6 +29,10 @@ permissions:
   contents: write
   actions: read
 
+concurrency:
+  group: maps-latest-release
+  cancel-in-progress: false
+
 jobs:
   prepare-matrix:
     runs-on: ubuntu-latest
@@ -45,7 +49,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Python test dependencies
-        run: python3 -m pip install --break-system-packages osmium numpy pillow pytest
+        run: python3 -m pip install --break-system-packages osmium numpy pillow rasterio pmtiles==3.8.2 pytest
 
       - name: Test map tooling
         run: python3 -m pytest -q tools/mapgen/tests
@@ -195,7 +199,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gdal-bin osmium-tool
-          python3 -m pip install --break-system-packages osmium numpy pillow
+          python3 -m pip install --break-system-packages osmium numpy pillow rasterio
           curl -fL --retry 3 \
             -o /tmp/go-pmtiles.tar.gz \
             "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz"
@@ -225,6 +229,15 @@ jobs:
           print(",".join(str(x) for x in match["bounds"]))
           ')
           echo "Building region=${REGION} bounds=${BOUNDS}"
+
+          NATIVE_HD=$(python3 -c '
+          import json, os
+          regions = json.loads(open("tools/mapgen/regions.json", encoding="utf-8").read())
+          match = next(r for r in regions if r["id"] == os.environ["REGION"])
+          print("true" if match.get("nativeTerrainHd", False) else "false")
+          ')
+          TERRAIN_OPTIONS=()
+          if [[ "${NATIVE_HD}" == "true" ]]; then TERRAIN_OPTIONS+=(--native-hd); fi
 
           python3 tools/mapgen/prepare_region_pbf.py assemble-region \
             --region "${REGION}" \
@@ -256,8 +269,10 @@ jobs:
             --bounds "${BOUNDS}" \
             --dem-cache dem-cache \
             --region-id "${REGION}" \
+            "${TERRAIN_OPTIONS[@]}" \
             --output "work/${REGION}-terrain.mbtiles"
           pmtiles convert "work/${REGION}-terrain.mbtiles" "dist-maps/${REGION}-terrain.pmtiles"
+          test "$(stat -c%s "dist-maps/${REGION}-terrain.pmtiles")" -le $((250 * 1024 * 1024))
 
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \

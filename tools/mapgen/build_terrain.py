@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import math
 import sqlite3
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PIL import Image
@@ -16,11 +18,16 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_trail_graph import HgtDem  # noqa: E402
 
+if TYPE_CHECKING:
+    from tinitaly_hd import TinitalyTerrain
+
 TILE_SIZE = 256
 TERRARIUM_OFFSET = 32768.0
 TERRARIUM_MAX = 65535.996
 DEFAULT_MIN_ZOOM = 8
 DEFAULT_MAX_ZOOM = 12
+HD_ZOOM = 13
+MAX_TERRAIN_PAYLOAD_BYTES = 240 * 1024 * 1024
 
 
 def encode_terrarium_rgb(elevations: np.ndarray) -> np.ndarray:
@@ -187,6 +194,49 @@ def parse_bounds(raw: str) -> tuple[float, float, float, float]:
     return parts[0], parts[1], parts[2], parts[3]
 
 
+def append_native_hd_tiles(bounds: tuple[float, ...], output_path: Path, source: TinitalyTerrain) -> int:
+    """Append only complete native HD tiles to the existing regional terrain archive."""
+    conn = sqlite3.connect(output_path)
+    count = 0
+    try:
+        existing_bytes = conn.execute("SELECT COALESCE(SUM(length(tile_data)), 0) FROM tiles").fetchone()[0]
+        for x, y, png in native_hd_tiles(bounds, source):
+            existing_bytes += len(png)
+            if existing_bytes > MAX_TERRAIN_PAYLOAD_BYTES:
+                raise ValueError("Regional terrain payload exceeds the supported archive size")
+            conn.execute(
+                "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
+                (HD_ZOOM, x, (1 << HD_ZOOM) - 1 - y, png),
+            )
+            count += 1
+        if count:
+            from tinitaly_hd import ATTRIBUTION, SOURCE_DOI
+
+            conn.execute("UPDATE metadata SET value = ? WHERE name = 'maxzoom'", (str(HD_ZOOM),))
+            conn.executemany("INSERT INTO metadata (name, value) VALUES (?, ?)", [
+                ("attribution", "SRTM / Mapzen Terrain Tiles; " + ATTRIBUTION),
+                ("native_hd_source", SOURCE_DOI),
+                ("native_hd_tiles", str(count)),
+                ("native_hd_source_sha256", json.dumps(source.fingerprints, sort_keys=True)),
+            ])
+        conn.commit()
+    finally:
+        conn.close()
+    return count
+
+
+def native_hd_tiles(bounds: tuple[float, ...], source: TinitalyTerrain):
+    """Yield complete native HD XYZ tiles encoded as Terrarium PNGs."""
+    west, south, east, north = bounds
+    x0, x1 = lon_to_tile_x(west, HD_ZOOM), lon_to_tile_x(east, HD_ZOOM)
+    y0, y1 = lat_to_tile_y(north, HD_ZOOM), lat_to_tile_y(south, HD_ZOOM)
+    for x in range(x0, x1 + 1):
+        for y in range(y0, y1 + 1):
+            elevation = source.sample(x, y)
+            if elevation is not None:
+                yield x, y, render_terrarium_png(elevation)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build Terrarium raster-dem MBTiles from SRTM HGT tiles")
     parser.add_argument("--bounds", required=True, help="min_lon,min_lat,max_lon,max_lat")
@@ -194,8 +244,12 @@ def main() -> None:
     parser.add_argument("--region-id", required=True)
     parser.add_argument("--min-zoom", type=int, default=DEFAULT_MIN_ZOOM)
     parser.add_argument("--max-zoom", type=int, default=DEFAULT_MAX_ZOOM)
+    parser.add_argument("--native-hd", action="store_true", help="Append native TINITALY z13 where available")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+
+    if args.native_hd and args.max_zoom != DEFAULT_MAX_ZOOM:
+        parser.error("--native-hd requires standard terrain through z12")
 
     dem = HgtDem(args.dem_cache)
     bounds = parse_bounds(args.bounds)
@@ -207,7 +261,16 @@ def main() -> None:
         min_zoom=args.min_zoom,
         max_zoom=args.max_zoom,
     )
-    print(f"Built {args.output} with {count} Terrarium PNG tiles (z{args.min_zoom}..z{args.max_zoom})")
+    hd_count = 0
+    if args.native_hd:
+        from tinitaly_hd import TinitalyTerrain
+
+        west, south, east, north = bounds
+        source_bounds = (west - 0.06, south - 0.06, east + 0.06, north + 0.06)
+        with TinitalyTerrain(args.dem_cache / "tinitaly-1.1", source_bounds) as source:
+            hd_count = append_native_hd_tiles(bounds, args.output, source)
+    actual_max = HD_ZOOM if hd_count else args.max_zoom
+    print(f"Built {args.output} with {count + hd_count} Terrarium PNG tiles (z{args.min_zoom}..z{actual_max}, {hd_count} native HD)")
 
 
 if __name__ == "__main__":

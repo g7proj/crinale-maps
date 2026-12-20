@@ -83,7 +83,10 @@ def test_generate_catalog_includes_terrain_fields(tmp_path: Path) -> None:
     base_pm = tmp_path / "alpi-giulie-carniche.pmtiles"
     terrain_pm = tmp_path / "alpi-giulie-carniche-terrain.pmtiles"
     base_pm.write_bytes(b"base")
-    terrain_pm.write_bytes(b"terrain")
+    header = bytearray(127)
+    header[:8] = b"PMTiles\x03"
+    header[99:102] = bytes((2, 8, 13))
+    terrain_pm.write_bytes(header)
 
     entries = gc.build_catalog(tmp_path, "https://example.com/maps")
     assert len(entries) == 1
@@ -92,5 +95,47 @@ def test_generate_catalog_includes_terrain_fields(tmp_path: Path) -> None:
     assert entry["bounds"] == [12.35, 46.05, 14.05, 46.72]
     assert entry["terrainUrl"] == "https://example.com/maps/alpi-giulie-carniche-terrain.pmtiles"
     assert len(entry["terrainSha256"]) == 64
-    assert entry["terrainSizeBytes"] == 7
+    assert entry["terrainSizeBytes"] == 127
     assert entry["terrainSchemaVersion"] == gc.TERRAIN_SCHEMA_VERSION
+    assert entry["terrainMaxZoom"] == 13
+
+
+def test_native_terrain_is_appended_without_replacing_standard_tiles(tmp_path: Path) -> None:
+    class FakeNative:
+        fingerprints = {"test": "a" * 64}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def sample(self, x: int, y: int):
+            self.calls += 1
+            return np.full((256, 256), 1800.0) if self.calls == 1 else None
+
+    archive = tmp_path / "terrain.mbtiles"
+    with sqlite3.connect(archive) as conn:
+        conn.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+        conn.execute("INSERT INTO metadata VALUES ('maxzoom', '12')")
+        conn.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+        conn.execute("INSERT INTO tiles VALUES (12, 0, 0, ?)", (b"standard",))
+
+    source = FakeNative()
+    count = bt.append_native_hd_tiles((13.0, 46.0, 13.1, 46.1), archive, source)
+    assert count == 1
+    assert source.calls > 1
+    with sqlite3.connect(archive) as conn:
+        rows = conn.execute("SELECT zoom_level, tile_data FROM tiles ORDER BY zoom_level").fetchall()
+        assert rows[0] == (12, b"standard")
+        assert rows[1][0] == 13
+        assert rows[1][1][:8] == b"\x89PNG\r\n\x1a\n"
+        metadata = dict(conn.execute("SELECT name, value FROM metadata"))
+        assert metadata["maxzoom"] == "13"
+        assert metadata["native_hd_tiles"] == "1"
+        assert json.loads(metadata["native_hd_source_sha256"]) == source.fingerprints
+
+
+def test_tinitaly_source_cells_cover_dolomiti_pilot() -> None:
+    from tinitaly_hd import _source_names
+
+    names = {"w51070_s10", "w51075_s10", "w51570_s10", "w51575_s10", "w50060_s10"}
+    result = _source_names((11.93, 46.43, 12.40, 46.70), names)
+    assert set(result) == names - {"w50060_s10"}
