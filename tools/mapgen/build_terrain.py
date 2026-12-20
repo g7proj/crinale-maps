@@ -9,17 +9,15 @@ import json
 import math
 import sqlite3
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_trail_graph import HgtDem  # noqa: E402
-
-if TYPE_CHECKING:
-    from tinitaly_hd import TinitalyTerrain
 
 TILE_SIZE = 256
 TERRARIUM_OFFSET = 32768.0
@@ -28,6 +26,61 @@ DEFAULT_MIN_ZOOM = 8
 DEFAULT_MAX_ZOOM = 12
 HD_ZOOM = 13
 MAX_TERRAIN_PAYLOAD_BYTES = 240 * 1024 * 1024
+NATIVE_SOURCES = ("tinitaly", "usgs-3dep", "ign-rge-alti", "ign-tinitaly")
+
+
+class NativeTerrain(Protocol):
+    """Native elevation source capable of producing complete z13 XYZ tiles."""
+
+    fingerprints: dict[str, str]
+
+    def sample(self, x: int, y: int) -> np.ndarray | None: ...
+
+
+class CombinedNativeTerrain:
+    """Select the first complete native tile from the regional source providers."""
+
+    def __init__(self, providers: list[NativeTerrain]):
+        self.providers = providers
+        self.fingerprints = {
+            f"{type(provider).__name__}/{name}": digest
+            for provider in providers
+            for name, digest in provider.fingerprints.items()
+        }
+
+    def sample(self, x: int, y: int) -> np.ndarray | None:
+        for provider in self.providers:
+            elevations = provider.sample(x, y)
+            if elevations is not None:
+                return elevations
+        return None
+
+
+@contextmanager
+def open_native_terrain(kind: str, cache: Path, bounds: tuple[float, ...]):
+    """Open the configured native terrain sources and provide their attribution."""
+    from tinitaly_hd import TinitalyTerrain, ATTRIBUTION as IT_ATTR, SOURCE_DOI as IT_URL
+
+    with ExitStack() as stack:
+        if kind == "tinitaly":
+            source = stack.enter_context(TinitalyTerrain(cache / "tinitaly-1.1", bounds))
+            yield source, IT_ATTR, IT_URL
+        elif kind == "usgs-3dep":
+            from usgs_3dep import Usgs3depTerrain, ATTRIBUTION, SOURCE_DOI
+
+            source = stack.enter_context(Usgs3depTerrain(cache / "usgs-3dep", bounds))
+            yield source, ATTRIBUTION, SOURCE_DOI
+        elif kind in ("ign-rge-alti", "ign-tinitaly"):
+            from ign_rge_alti import IgnRgeAltiTerrain, ATTRIBUTION, SOURCE_DOI
+
+            france = stack.enter_context(IgnRgeAltiTerrain(cache / "ign-rge-alti", bounds))
+            if kind == "ign-tinitaly":
+                italy = stack.enter_context(TinitalyTerrain(cache / "tinitaly-1.1", bounds))
+                yield CombinedNativeTerrain([france, italy]), f"{ATTRIBUTION}; {IT_ATTR}", json.dumps([SOURCE_DOI, IT_URL])
+            else:
+                yield france, ATTRIBUTION, SOURCE_DOI
+        else:
+            raise ValueError(f"Unsupported native terrain source: {kind}")
 
 
 def encode_terrarium_rgb(elevations: np.ndarray) -> np.ndarray:
@@ -194,7 +247,10 @@ def parse_bounds(raw: str) -> tuple[float, float, float, float]:
     return parts[0], parts[1], parts[2], parts[3]
 
 
-def append_native_hd_tiles(bounds: tuple[float, ...], output_path: Path, source: TinitalyTerrain) -> int:
+def append_native_hd_tiles(
+    bounds: tuple[float, ...], output_path: Path, source: NativeTerrain,
+    attribution: str | None = None, source_url: str | None = None,
+) -> int:
     """Append only complete native HD tiles to the existing regional terrain archive."""
     conn = sqlite3.connect(output_path)
     count = 0
@@ -214,8 +270,8 @@ def append_native_hd_tiles(bounds: tuple[float, ...], output_path: Path, source:
 
             conn.execute("UPDATE metadata SET value = ? WHERE name = 'maxzoom'", (str(HD_ZOOM),))
             conn.executemany("INSERT INTO metadata (name, value) VALUES (?, ?)", [
-                ("attribution", "SRTM / Mapzen Terrain Tiles; " + ATTRIBUTION),
-                ("native_hd_source", SOURCE_DOI),
+                ("attribution", "SRTM / Mapzen Terrain Tiles; " + (attribution or ATTRIBUTION)),
+                ("native_hd_source", source_url or SOURCE_DOI),
                 ("native_hd_tiles", str(count)),
                 ("native_hd_source_sha256", json.dumps(source.fingerprints, sort_keys=True)),
             ])
@@ -225,7 +281,7 @@ def append_native_hd_tiles(bounds: tuple[float, ...], output_path: Path, source:
     return count
 
 
-def native_hd_tiles(bounds: tuple[float, ...], source: TinitalyTerrain):
+def native_hd_tiles(bounds: tuple[float, ...], source: NativeTerrain):
     """Yield complete native HD XYZ tiles encoded as Terrarium PNGs."""
     west, south, east, north = bounds
     x0, x1 = lon_to_tile_x(west, HD_ZOOM), lon_to_tile_x(east, HD_ZOOM)
@@ -245,11 +301,15 @@ def main() -> None:
     parser.add_argument("--min-zoom", type=int, default=DEFAULT_MIN_ZOOM)
     parser.add_argument("--max-zoom", type=int, default=DEFAULT_MAX_ZOOM)
     parser.add_argument("--native-hd", action="store_true", help="Append native TINITALY z13 where available")
+    parser.add_argument("--native-source", choices=NATIVE_SOURCES, help="Append native z13 using the configured source")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    if args.native_hd and args.max_zoom != DEFAULT_MAX_ZOOM:
-        parser.error("--native-hd requires standard terrain through z12")
+    if args.native_hd and args.native_source:
+        parser.error("Select only one native terrain option")
+    native_source = args.native_source or ("tinitaly" if args.native_hd else None)
+    if native_source and args.max_zoom != DEFAULT_MAX_ZOOM:
+        parser.error("Native terrain requires standard terrain through z12")
 
     dem = HgtDem(args.dem_cache)
     bounds = parse_bounds(args.bounds)
@@ -262,13 +322,13 @@ def main() -> None:
         max_zoom=args.max_zoom,
     )
     hd_count = 0
-    if args.native_hd:
-        from tinitaly_hd import TinitalyTerrain
-
+    if native_source:
         west, south, east, north = bounds
         source_bounds = (west - 0.06, south - 0.06, east + 0.06, north + 0.06)
-        with TinitalyTerrain(args.dem_cache / "tinitaly-1.1", source_bounds) as source:
-            hd_count = append_native_hd_tiles(bounds, args.output, source)
+        with open_native_terrain(native_source, args.dem_cache, source_bounds) as (source, attribution, source_url):
+            hd_count = append_native_hd_tiles(bounds, args.output, source, attribution, source_url)
+        if not hd_count:
+            raise ValueError(f"No complete native HD tiles found for {args.region_id}")
     actual_max = HD_ZOOM if hd_count else args.max_zoom
     print(f"Built {args.output} with {count + hd_count} Terrarium PNG tiles (z{args.min_zoom}..z{actual_max}, {hd_count} native HD)")
 

@@ -117,5 +117,43 @@
       "osmfr:italy/lombardia",
       "osmfr:italy/emilia_romagna"
     ]
+  },
+  {
+    "id": "mount-rainier",
+    "displayName": "Mount Rainier",
+    "macroArea": "Nord America",
+    "nativeTerrainSource": "usgs-3dep",
+    "area": "Mount Rainier National Park, Paradise, Sunrise e Cascades",
+    "format": "PMTILES",
+    "bounds": [-122.50, 46.19, -121.0, 47.36],
+    "centerLat": 46.85,
+    "centerLon": -121.76,
+    "pbfSources": [
+      "geofabrik:north-america/us/washington"
+    ]
+  },
+  {
+    "id": "chamonix-mont-blanc",
+    "displayName": "Chamonix & Monte Bianco",
+    "macroArea": "Alpi Occidentali",
+    "nativeTerrainSource": "ign-tinitaly",
+    "area": "Chamonix, Monte Bianco, Courmayeur, Valle d'Aosta e Vallese",
+    "format": "PMTILES",
+    "bounds": [6.00, 45.30, 7.75, 46.55],
+    "centerLat": 45.91,
+    "centerLon": 6.87,
+    "pbfSources": [
+      "osmfr:france/rhone_alpes/haute_savoie",
+      "osmfr:france/rhone_alpes/savoie",
+      "osmfr:france/rhone_alpes/ain",
+      "osmfr:france/rhone_alpes/isere",
+      "osmfr:switzerland/geneva",
+      "osmfr:switzerland/valais",
+      "osmfr:switzerland/vaud",
+      "osmfr:switzerland/fribourg",
+      "osmfr:switzerland/bern",
+      "osmfr:italy/valle_aosta",
+      "osmfr:italy/piemonte"
+    ]
   }
 ]

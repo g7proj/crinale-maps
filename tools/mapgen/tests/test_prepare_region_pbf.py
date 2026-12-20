@@ -35,7 +35,7 @@ class _CountingCollector(osmium.SimpleHandler):
 
 def test_regions_manifest_is_valid() -> None:
     regions = prp.load_regions()
-    assert len(regions) == 7
+    assert len(regions) == 9
 
     id_re = re.compile(r"^[a-z0-9_-]+$")
     ids: list[str] = []
@@ -71,6 +71,14 @@ def test_source_url_supports_osmfr_and_geofabrik() -> None:
         prp.source_url("geofabrik:slovenia")
         == "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf"
     )
+    assert (
+        prp.source_url("geofabrik:europe/france/rhone-alpes")
+        == "https://download.geofabrik.de/europe/france/rhone-alpes-latest.osm.pbf"
+    )
+    assert (
+        prp.source_url("geofabrik:north-america/us/washington")
+        == "https://download.geofabrik.de/north-america/us/washington-latest.osm.pbf"
+    )
     try:
         prp.source_url("italy/nord-est")
     except ValueError:
@@ -82,12 +90,47 @@ def test_source_url_supports_osmfr_and_geofabrik() -> None:
 def test_source_slug_normalizes_and_validates() -> None:
     assert prp.source_slug("osmfr:italy/friuli_venezia_giulia") == "osmfr_italy_friuli_venezia_giulia"
     assert prp.source_slug("geofabrik:slovenia") == "geofabrik_slovenia"
+    assert prp.source_slug("geofabrik:north-america/us/washington") == "geofabrik_north-america_us_washington"
     try:
         prp.source_slug("osmfr:../escape")
     except ValueError:
         pass
     else:
         raise AssertionError("Expected ValueError for path traversal source")
+
+
+def test_new_mountain_regions_remain_partial_publication() -> None:
+    regions = prp.load_regions()
+    selected, full_build = prp.select_regions(regions, "new-mountain-regions")
+    assert selected == ["mount-rainier", "chamonix-mont-blanc"]
+    assert not full_build
+    for region_id in selected:
+        assert prp.select_regions(regions, region_id) == ([region_id], False)
+
+    all_ids = [region["id"] for region in regions]
+    assert prp.select_regions(regions, "all") == (all_ids, True)
+    assert prp.select_regions(regions, "new-mountain-regions", scheduled=True) == (all_ids, True)
+
+
+def test_new_mountain_regions_use_native_dem_and_cross_border_extracts() -> None:
+    rainier = prp.get_region(prp.DEFAULT_REGIONS_FILE, "mount-rainier")
+    chamonix = prp.get_region(prp.DEFAULT_REGIONS_FILE, "chamonix-mont-blanc")
+
+    assert rainier["nativeTerrainSource"] == "usgs-3dep"
+    assert rainier["pbfSources"] == ["geofabrik:north-america/us/washington"]
+
+    assert chamonix["nativeTerrainSource"] == "ign-tinitaly"
+    for source in (
+        "osmfr:france/rhone_alpes/haute_savoie",
+        "osmfr:france/rhone_alpes/savoie",
+        "osmfr:switzerland/valais",
+        "osmfr:italy/valle_aosta",
+    ):
+        assert source in chamonix["pbfSources"]
+
+    # Native TINITALY upgrade workflow selects only the existing Italian Alpine sectors.
+    assert not rainier.get("nativeTerrainHd")
+    assert not chamonix.get("nativeTerrainHd")
 
 
 def test_deduplicate_pbf_keeps_highest_version(tmp_path: Path) -> None:

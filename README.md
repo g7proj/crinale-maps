@@ -3,17 +3,17 @@
 Public offline `.pmtiles` regional vector map packages and `catalog.json` manifest for **Crinale**.
 
 ## Automated Map Generation
-The GitHub Actions workflow [`.github/workflows/build-maps.yml`](.github/workflows/build-maps.yml) is driven by [`tools/mapgen/regions.json`](tools/mapgen/regions.json) and runs a parallel build matrix over all geographic sectors. For each sector, [`tools/mapgen/prepare_region_pbf.py`](tools/mapgen/prepare_region_pbf.py) clips, merges, and deduplicates the required European OpenStreetMap extracts from [OpenStreetMap France](https://download.openstreetmap.fr/extracts/europe/) and [Geofabrik](https://download.geofabrik.de/europe/) (including cross-border coverage in Austria, Slovenia, Switzerland, and Croatia), and then [Planetiler](https://github.com/onthegomap/planetiler), `pyosmium`, GDAL, and `go-pmtiles` generate:
+The GitHub Actions workflow [`.github/workflows/build-maps.yml`](.github/workflows/build-maps.yml) is driven by [`tools/mapgen/regions.json`](tools/mapgen/regions.json) and runs a parallel build matrix over all geographic sectors. For each sector, [`tools/mapgen/prepare_region_pbf.py`](tools/mapgen/prepare_region_pbf.py) clips, merges, and deduplicates the required OpenStreetMap extracts from [OpenStreetMap France](https://download.openstreetmap.fr/extracts/europe/) and [Geofabrik](https://download.geofabrik.de/) (including North America and cross-border Alpine regions), and then [Planetiler](https://github.com/onthegomap/planetiler), `pyosmium`, GDAL, and `go-pmtiles` generate:
 - a regional OpenMapTiles `.pmtiles` vector archive enriched with:
   - a dedicated `hiking_trails` vector layer (CAI/SAC grades `T`, `E`, `EE`, `EEA` and trail `ref` numbers),
   - a `contour` vector layer ([`tools/mapgen/build_contours.py`](tools/mapgen/build_contours.py), 25 m minor / 100 m index elevation contours from SRTM),
 - an offline `<region>-places.json` search index,
 - a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles), and
-- an optional `<region>-terrain.pmtiles` Terrarium `raster-dem` package (standard `z8..z12`, with native `z13` tiles in the five Alpine sectors wherever complete coverage exists, [`tools/mapgen/build_terrain.py`](tools/mapgen/build_terrain.py)).
+- an optional `<region>-terrain.pmtiles` Terrarium `raster-dem` package (standard `z8..z12`, with native `z13` tiles in configured mountain sectors wherever complete coverage exists, [`tools/mapgen/build_terrain.py`](tools/mapgen/build_terrain.py)).
 
 Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) computes SHA-256 checksums, writes `catalog.json` (including `macroArea` and `bounds`), and publishes all assets to the [`maps-latest`](https://github.com/g7proj/crinale-maps/releases/tag/maps-latest) GitHub Release.
 
-### Included Sectors (Northeast Italy & Cross-Border Alps)
+### Included Sectors
 
 #### Alpi Orientali
 - `alpi-giulie-carniche` — **Alpi Giulie & Carniche** (Carnia, Giulie, Dolomiti Friulane, Triglav & Carinzia)
@@ -26,9 +26,19 @@ Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) 
 - `carso-pianura-friulana` — **Carso, Collio & Pianura Friulana** (Carso Triestino e Sloveno, Collio, Udine, Pordenone & Costa)
 - `pianura-veneta-colli` — **Pianura Veneta, Euganei & Berici** (Colli Euganei e Berici, Montello, Verona, Vicenza, Padova, Treviso & Venezia)
 
+#### Alpi Occidentali
+- `chamonix-mont-blanc` — **Chamonix & Monte Bianco** (Chamonix, Mont Blanc, Courmayeur, western Aosta Valley, Valais)
+
+#### Nord America
+- `mount-rainier` — **Mount Rainier** (Mount Rainier National Park, Paradise, Sunrise, adjacent Cascades)
+
+The `new-mountain-regions` workflow input builds both complete new regions together and preserves the existing catalog entries. Individual regions can also be selected.
+
 ### Native terrain resolution
 
 The five Alpine sectors use [TINITALY 1.1](https://doi.org/10.13127/tinitaly/1.1), a native 10 m DEM by Tarquini, Isola, Favalli, Battistini and Dotta (INGV, CC BY 4.0). Each region retains one terrain archive. Complete native tiles are appended at zoom 13, with standard coverage retained across the region, including cross-border and incomplete native tiles. Source archive fingerprints and attribution are embedded in the terrain metadata. The catalog reports the actual `terrainMaxZoom`, checksum and byte size. Archives must remain within the application's 250 MiB limit.
+
+Mount Rainier uses the [USGS 3DEP 1/3 arc-second seamless DEM](https://data.usgs.gov/datacatalog/data/USGS%3A3a81321b-c153-416f-98b7-cc8e5f0e17c3) (approximately 10 m, public domain). Chamonix combines French [IGN RGE ALTI](https://www.data.gouv.fr/datasets/rge-alti-r) numerical GeoTIFF coverage sampled at 10 m (Licence Ouverte 2.0) with native TINITALY coverage in Italy. Standard coverage is retained in Switzerland and at incomplete native tile boundaries. Source fingerprints and attribution are recorded in each archive.
 
 Run the manual [Upgrade Native Alpine Terrain workflow](.github/workflows/upgrade-terrain.yml) to upgrade the five published terrain archives independently of the full map build. It verifies the current catalog checksums, preserves the published z8–12 tile payloads, and replaces the native z13 level using `tools/mapgen/upgrade_terrain.py`. All five archives are built and uploaded under content-addressed asset names before the catalog is switched. The catalog update is restricted to their terrain metadata, and the application continues to store each archive under its stable regional filename.
 

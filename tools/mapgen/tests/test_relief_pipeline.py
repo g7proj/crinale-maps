@@ -133,6 +133,26 @@ def test_native_terrain_is_appended_without_replacing_standard_tiles(tmp_path: P
         assert json.loads(metadata["native_hd_source_sha256"]) == source.fingerprints
 
 
+def test_combined_native_source_selects_available_complete_tile() -> None:
+    class FrenchTerrain:
+        fingerprints = {"cell": "a" * 64}
+
+        def sample(self, x, y):
+            return np.full((256, 256), 2000.0) if x == 0 else None
+
+    class ItalianTerrain:
+        fingerprints = {"cell": "b" * 64}
+
+        def sample(self, x, y):
+            return np.full((256, 256), 1800.0) if x <= 1 else None
+
+    combined = bt.CombinedNativeTerrain([FrenchTerrain(), ItalianTerrain()])
+    assert combined.sample(0, 0)[0, 0] == 2000.0
+    assert combined.sample(1, 0)[0, 0] == 1800.0
+    assert combined.sample(2, 0) is None
+    assert len(combined.fingerprints) == 2
+
+
 def test_tinitaly_source_cells_cover_dolomiti_pilot() -> None:
     from tinitaly_hd import _source_names
 

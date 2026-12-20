@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - all
+          - new-mountain-regions
           - alpi-giulie-carniche
           - dolomiti
           - alto-adige-nord
@@ -17,6 +18,8 @@ on:
           - prealpi-venete
           - carso-pianura-friulana
           - pianura-veneta-colli
+          - mount-rainier
+          - chamonix-mont-blanc
       artifact_run_id:
         description: Optional prior workflow run ID to republish map-* artifacts without rebuilding
         required: false
@@ -65,12 +68,13 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from tools.mapgen.prepare_region_pbf import select_regions
 
           regions = json.loads(Path("tools/mapgen/regions.json").read_text(encoding="utf-8"))
           by_id = {r["id"]: r for r in regions}
-          all_ids = [r["id"] for r in regions]
-          is_full = os.environ["EVENT_NAME"] == "schedule" or os.environ["INPUT_REGION"] == "all"
-          selected = all_ids if is_full else [os.environ["INPUT_REGION"]]
+          selected, is_full = select_regions(
+              regions, os.environ["INPUT_REGION"], scheduled=os.environ["EVENT_NAME"] == "schedule"
+          )
           republish_id = os.environ["ARTIFACT_RUN_ID"].strip()
           if republish_id and not republish_id.isdigit():
               raise SystemExit(f"Invalid artifact_run_id: {republish_id!r}")
@@ -230,14 +234,14 @@ jobs:
           ')
           echo "Building region=${REGION} bounds=${BOUNDS}"
 
-          NATIVE_HD=$(python3 -c '
+          NATIVE_SOURCE=$(python3 -c '
           import json, os
           regions = json.loads(open("tools/mapgen/regions.json", encoding="utf-8").read())
           match = next(r for r in regions if r["id"] == os.environ["REGION"])
-          print("true" if match.get("nativeTerrainHd", False) else "false")
+          print(match.get("nativeTerrainSource") or ("tinitaly" if match.get("nativeTerrainHd") else ""))
           ')
           TERRAIN_OPTIONS=()
-          if [[ "${NATIVE_HD}" == "true" ]]; then TERRAIN_OPTIONS+=(--native-hd); fi
+          if [[ -n "${NATIVE_SOURCE}" ]]; then TERRAIN_OPTIONS+=(--native-source "${NATIVE_SOURCE}"); fi
 
           python3 tools/mapgen/prepare_region_pbf.py assemble-region \
             --region "${REGION}" \
@@ -248,31 +252,32 @@ jobs:
 
           python3 tools/mapgen/extract_hiking_and_places.py \
             --pbf "sources/${REGION}.osm.pbf" \
-            --bounds "${BOUNDS}" \
+            --bounds="${BOUNDS}" \
             --hiking-out work/hiking_trails.geojson \
             --places-out "dist-maps/${REGION}-places.json"
 
           python3 tools/mapgen/build_trail_graph.py \
             --pbf "sources/${REGION}.osm.pbf" \
-            --bounds "${BOUNDS}" \
+            --bounds="${BOUNDS}" \
             --region-id "${REGION}" \
             --places "dist-maps/${REGION}-places.json" \
             --dem-cache dem-cache \
             --output "dist-maps/${REGION}-graph.sqlite"
 
           python3 tools/mapgen/build_contours.py \
-            --bounds "${BOUNDS}" \
+            --bounds="${BOUNDS}" \
             --dem-cache dem-cache \
             --output work/contours.geojson
 
           python3 tools/mapgen/build_terrain.py \
-            --bounds "${BOUNDS}" \
+            --bounds="${BOUNDS}" \
             --dem-cache dem-cache \
             --region-id "${REGION}" \
             "${TERRAIN_OPTIONS[@]}" \
             --output "work/${REGION}-terrain.mbtiles"
           pmtiles convert "work/${REGION}-terrain.mbtiles" "dist-maps/${REGION}-terrain.pmtiles"
           test "$(stat -c%s "dist-maps/${REGION}-terrain.pmtiles")" -le $((250 * 1024 * 1024))
+          rm -rf dem-cache
 
           docker run --rm --network=host \
             -v "${{ github.workspace }}/sources:/data/sources" \
@@ -363,9 +368,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download maps-latest -p catalog.json -O existing-catalog.json || true
+          gh release download maps-latest -p catalog.json -O existing-catalog.json
 
       - name: Generate catalog.json with SHA-256 checksums
+        env:
+          REGIONS: ${{ needs.prepare-matrix.outputs.regions }}
+          IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
         run: |
           EXISTING_ARG=""
           if [ -s existing-catalog.json ]; then
@@ -377,6 +385,31 @@ jobs:
             --regions-file tools/mapgen/regions.json \
             ${EXISTING_ARG} \
             --output dist-maps/catalog.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          dist = Path("dist-maps")
+          selected = set(json.loads(os.environ["REGIONS"]))
+          expected = {region + suffix for region in selected for suffix in (".pmtiles", "-terrain.pmtiles", "-places.json", "-graph.sqlite")}
+          unexpected = {path.name for path in dist.iterdir() if path.is_file()} - expected - {"catalog.json"}
+          if unexpected:
+              raise SystemExit(f"Unexpected regional artifacts: {unexpected}")
+          for region in selected:
+              for suffix in (".pmtiles", "-terrain.pmtiles", "-places.json", "-graph.sqlite"):
+                  path = dist / (region + suffix)
+                  if not path.is_file() or path.stat().st_size == 0:
+                      raise SystemExit(f"Missing required regional artifact: {path}")
+              if (dist / (region + "-places.json")).stat().st_size > 10 * 1024 * 1024:
+                  raise SystemExit(f"Offline place index exceeds the application limit for {region}")
+          output = dist / "catalog.json"
+          entries = json.loads(output.read_text())
+          if os.environ["IS_FULL_BUILD"] != "true":
+              existing = {entry["id"]: entry for entry in json.loads(Path("existing-catalog.json").read_text())}
+              if not set(existing).issubset({entry["id"] for entry in entries}):
+                  raise SystemExit("Partial publication would remove existing regions")
+              entries = [existing.get(entry["id"], entry) if entry["id"] not in selected else entry for entry in entries]
+              output.write_text(json.dumps(entries, indent=2) + "\n")
+          PY
           cat dist-maps/catalog.json
 
       - name: Publish maps-latest GitHub Release
@@ -394,7 +427,14 @@ jobs:
             if [ ${#map_assets[@]} -gt 0 ]; then
               gh release upload maps-latest "${map_assets[@]}" --clobber
             fi
-            gh release upload maps-latest dist-maps/catalog.json --clobber
+            if ! gh release upload maps-latest dist-maps/catalog.json --clobber; then
+              if [ -s existing-catalog.json ]; then
+                mkdir -p rollback
+                cp existing-catalog.json rollback/catalog.json
+                gh release upload maps-latest rollback/catalog.json --clobber
+              fi
+              exit 1
+            fi
           else
             gh release create maps-latest dist-maps/* \
               --title "Crinale Offline Maps (Latest)" \

@@ -18,7 +18,18 @@ import osmium
 DEFAULT_REGIONS_FILE = Path(__file__).resolve().parent / "regions.json"
 DEFAULT_PAD_DEG = 0.15
 OSMFR_BASE_URL = "https://download.openstreetmap.fr/extracts/europe"
-GEOFABRIK_BASE_URL = "https://download.geofabrik.de/europe"
+GEOFABRIK_BASE_URL = "https://download.geofabrik.de"
+GEOFABRIK_CONTINENTS = frozenset({
+    "africa",
+    "antarctica",
+    "asia",
+    "australia-oceania",
+    "central-america",
+    "europe",
+    "north-america",
+    "south-america",
+})
+NEW_MOUNTAIN_REGIONS = ("mount-rainier", "chamonix-mont-blanc")
 REGION_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 SOURCE_RE = re.compile(r"^(?:osmfr|geofabrik):[a-z0-9/_-]+$")
 
@@ -46,6 +57,11 @@ def source_url(source: str) -> str:
     if provider == "osmfr":
         return f"{OSMFR_BASE_URL}/{subpath}-latest.osm.pbf"
     if provider == "geofabrik":
+        # Existing continent-less source keys refer to Europe. Explicit continent-qualified
+        # keys can address other Geofabrik extracts using the same fixed HTTPS host.
+        continent, separator, _ = subpath.partition("/")
+        if not separator or continent not in GEOFABRIK_CONTINENTS:
+            subpath = f"europe/{subpath}"
         return f"{GEOFABRIK_BASE_URL}/{subpath}-latest.osm.pbf"
     raise ValueError(f"Unsupported provider: {provider!r}")
 
@@ -93,6 +109,17 @@ def get_region(regions_file: Path, region_id: str) -> dict[str, Any]:
         if entry["id"] == region_id:
             return entry
     raise KeyError(f"Unknown region id: {region_id}")
+
+
+def select_regions(regions: list[dict[str, Any]], requested: str, scheduled: bool = False) -> tuple[list[str], bool]:
+    """Returns region IDs and whether the requested build replaces the full published catalog."""
+    all_ids = [region["id"] for region in regions]
+    if scheduled or requested == "all":
+        return all_ids, True
+    selected = list(NEW_MOUNTAIN_REGIONS) if requested == "new-mountain-regions" else [requested]
+    if not set(selected).issubset(all_ids):
+        raise ValueError(f"Unknown region selection: {requested!r}")
+    return selected, False
 
 
 def pad_bounds(
@@ -289,8 +316,7 @@ def clip_source_for_regions(
                 [
                     "osmium",
                     "extract",
-                    "--bbox",
-                    bbox_arg,
+                    f"--bbox={bbox_arg}",
                     "--strategy=smart",
                     "--overwrite",
                     str(raw_pbf),
