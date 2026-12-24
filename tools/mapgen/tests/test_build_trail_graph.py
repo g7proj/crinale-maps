@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import sqlite3
 import sys
@@ -162,3 +163,613 @@ def test_prune_far_roads_keeps_roads_near_trails_only() -> None:
     kept = btg.prune_far_roads(edges)
     assert edges[0] in kept and edges[1] in kept and edges[2] in kept  # 3 reached at 1000 m, 4 at 4000 m
     assert edges[4] not in kept
+
+
+# ---------------------------------------------------------------------------
+# P2-02: Versioned cross-region shared OSM junctions (contract fixtures)
+# ---------------------------------------------------------------------------
+
+
+def _flat_elevation(_lat: float, _lon: float) -> float:
+    return 0.0
+
+
+def _build_pair(
+    tmp_path: Path,
+    xml_a: str,
+    xml_b: str,
+    bounds_a: btg.Bounds,
+    bounds_b: btg.Bounds,
+    *,
+    extra_regions: list[tuple[str, btg.Bounds]] | None = None,
+    source_snapshot_a: str = "osm:2026-12-24t00:00:00z",
+    source_snapshot_b: str = "osm:2026-12-24t00:00:00z",
+) -> tuple[Path, Path, dict[str, set[int]], list[int]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    pbf_a = tmp_path / "region-a.osm"
+    pbf_b = tmp_path / "region-b.osm"
+    pbf_a.write_text(xml_a, encoding="utf-8")
+    pbf_b.write_text(xml_b, encoding="utf-8")
+    out_a = tmp_path / "region-a-graph.sqlite"
+    out_b = tmp_path / "region-b-graph.sqlite"
+    all_regions = [("region-a", bounds_a), ("region-b", bounds_b), *(extra_regions or [])]
+    buffer_e6 = round(btg.JUNCTION_OVERLAP_BUFFER_DEG * btg.COORD_SCALE)
+
+    btg.build_graph(
+        pbf_a,
+        bounds_a,
+        None,
+        out_a,
+        _flat_elevation,
+        "region-a",
+        emit_junctions=True,
+        region_bounds=all_regions,
+        source_snapshot=source_snapshot_a,
+    )
+    btg.build_graph(
+        pbf_b,
+        bounds_b,
+        None,
+        out_b,
+        _flat_elevation,
+        "region-b",
+        emit_junctions=True,
+        region_bounds=all_regions,
+        source_snapshot=source_snapshot_b,
+    )
+
+    junctions: dict[str, set[int]] = {}
+    for region_id, path, bounds in (("region-a", out_a, bounds_a), ("region-b", out_b, bounds_b)):
+        with sqlite3.connect(path) as conn:
+            btg.validate_junction_extension(conn, region_id, btg.quantize_bounds_e6(bounds), buffer_e6)
+            junctions[region_id] = {
+                row[0] for row in conn.execute("SELECT osm_node_id FROM shared_junctions").fetchall()
+            }
+    shared = sorted(junctions["region-a"] & junctions["region-b"])
+    return out_a, out_b, junctions, shared
+
+
+def _shortest_path_distance_exact(
+    path_a: Path,
+    path_b: Path,
+    start: tuple[str, tuple[float, float]],
+    goal: tuple[str, tuple[float, float]],
+) -> float | None:
+    """Joins two indexed graphs strictly by exact ``shared_junctions.osm_node_id`` (<= 5 m)."""
+    adj: dict[tuple[str, int], list[tuple[tuple[str, int], float]]] = {}
+    osm_to_nodes: dict[int, list[tuple[str, int, int, int]]] = {}
+    endpoints: dict[tuple[str, int], tuple[int, int]] = {}
+
+    for region_id, db_path in (("region-a", path_a), ("region-b", path_b)):
+        with sqlite3.connect(db_path) as conn:
+            for node_id, lat_e6, lon_e6 in conn.execute("SELECT id, lat_e6, lon_e6 FROM nodes"):
+                endpoints[(region_id, node_id)] = (lat_e6, lon_e6)
+            for u, v, length_m in conn.execute("SELECT from_node, to_node, length_m FROM edges"):
+                adj.setdefault((region_id, u), []).append(((region_id, v), length_m))
+                adj.setdefault((region_id, v), []).append(((region_id, u), length_m))
+            for osm_id, node_id, lat_e6, lon_e6 in conn.execute(
+                "SELECT osm_node_id, node_id, lat_e6, lon_e6 FROM shared_junctions"
+            ):
+                osm_to_nodes.setdefault(osm_id, []).append((region_id, node_id, lat_e6, lon_e6))
+
+    for matches in osm_to_nodes.values():
+        for i in range(len(matches)):
+            reg_a, node_a, lat_a, lon_a = matches[i]
+            for j in range(i + 1, len(matches)):
+                reg_b, node_b, lat_b, lon_b = matches[j]
+                if reg_a == reg_b:
+                    continue
+                dist = btg.haversine_m(lat_a / 1e6, lon_a / 1e6, lat_b / 1e6, lon_b / 1e6)
+                if dist <= 5.0:
+                    adj.setdefault((reg_a, node_a), []).append(((reg_b, node_b), dist))
+                    adj.setdefault((reg_b, node_b), []).append(((reg_a, node_a), dist))
+
+    def resolve_node(target: tuple[str, tuple[float, float]]) -> tuple[str, int]:
+        region_id, (lat, lon) = target
+        target_e6 = (round(lat * 1e6), round(lon * 1e6))
+        for key, coord in endpoints.items():
+            if key[0] == region_id and coord == target_e6:
+                return key
+        raise AssertionError(f"Endpoint not found in {region_id}: {target_e6}")
+
+    start_key = resolve_node(start)
+    goal_key = resolve_node(goal)
+    dist_map = {start_key: 0.0}
+    heap = [(0.0, start_key)]
+    while heap:
+        d, node = heapq.heappop(heap)
+        if node == goal_key:
+            return d
+        if d > dist_map.get(node, float("inf")):
+            continue
+        for nxt, weight in adj.get(node, ()):
+            nd = d + weight
+            if nd < dist_map.get(nxt, float("inf")):
+                dist_map[nxt] = nd
+                heapq.heappush(heap, (nd, nxt))
+    return None
+
+
+def test_contract_fixture_1_shared_junction(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000001" lat="46.010000" lon="13.002000"/>
+  <node id="12000000002" lat="46.010000" lon="13.007000"/>
+  <node id="12000000003" lat="46.010000" lon="13.010000"/>
+  <node id="12000000004" lat="46.010000" lon="13.013000"/>
+  <node id="12000000005" lat="46.010000" lon="13.018000"/>
+  <node id="12000000006" lat="46.013000" lon="13.010000"/>
+  <way id="101">
+    <nd ref="12000000001"/><nd ref="12000000002"/><nd ref="12000000003"/><nd ref="12000000004"/><nd ref="12000000005"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="101"/>
+  </way>
+  <way id="102">
+    <nd ref="12000000003"/><nd ref="12000000006"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="mountain_hiking"/><tag k="ref" v="102"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0120, 46.0200)
+    bounds_b = (13.0080, 46.0000, 13.0200, 46.0200)
+    out_a, out_b, junctions, shared = _build_pair(tmp_path, xml, xml, bounds_a, bounds_b)
+
+    expected = {12000000002, 12000000003, 12000000004, 12000000006}
+    assert junctions["region-a"] == expected
+    assert junctions["region-b"] == expected
+    assert set(shared) == expected
+
+    n1 = ("region-a", (46.010000, 13.002000))
+    n5 = ("region-b", (46.010000, 13.018000))
+    n6 = ("region-b", (46.013000, 13.010000))
+    assert _shortest_path_distance_exact(out_a, out_b, n1, n5) == pytest.approx(1235.66, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, n5, n1) == pytest.approx(1235.66, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, n1, n6) == pytest.approx(951.41, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, n6, n1) == pytest.approx(951.41, abs=0.5)
+
+
+def test_contract_fixture_2_different_clipping(tmp_path: Path) -> None:
+    xml_a = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000101" lat="46.010000" lon="13.002000"/>
+  <node id="12000000102" lat="46.010000" lon="13.006500"/>
+  <node id="12000000103" lat="46.010000" lon="13.010000"/>
+  <node id="12000000104" lat="46.010000" lon="13.014000"/>
+  <way id="201">
+    <nd ref="12000000101"/><nd ref="12000000102"/><nd ref="12000000103"/><nd ref="12000000104"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="201"/>
+  </way>
+</osm>
+"""
+    xml_b = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000103" lat="46.010000" lon="13.010000"/>
+  <node id="12000000104" lat="46.010000" lon="13.014000"/>
+  <node id="12000000105" lat="46.010000" lon="13.017500"/>
+  <node id="12000000106" lat="46.010000" lon="13.022000"/>
+  <way id="201">
+    <nd ref="12000000103"/><nd ref="12000000104"/><nd ref="12000000105"/><nd ref="12000000106"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="201"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0160, 46.0200)
+    bounds_b = (13.0080, 46.0000, 13.0240, 46.0200)
+    out_a, out_b, junctions, shared = _build_pair(tmp_path, xml_a, xml_b, bounds_a, bounds_b)
+
+    assert junctions["region-a"] == {12000000102, 12000000103, 12000000104}
+    assert junctions["region-b"] == {12000000103, 12000000104, 12000000105}
+    assert shared == [12000000103, 12000000104]
+
+    n101 = ("region-a", (46.010000, 13.002000))
+    n106 = ("region-b", (46.010000, 13.022000))
+    assert _shortest_path_distance_exact(out_a, out_b, n101, n106) == pytest.approx(1544.57, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, n106, n101) == pytest.approx(1544.57, abs=0.5)
+
+
+def test_contract_fixture_3_overpass(tmp_path: Path) -> None:
+    xml_a = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000201" lat="46.010000" lon="13.004000"/>
+  <node id="12000000202" lat="46.010000" lon="13.009960"/>
+  <node id="12000000203" lat="46.010000" lon="13.010040"/>
+  <way id="301">
+    <nd ref="12000000201"/><nd ref="12000000202"/><nd ref="12000000203"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="layer" v="1"/><tag k="bridge" v="yes"/><tag k="ref" v="301"/>
+  </way>
+</osm>
+"""
+    xml_b = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000202" lat="46.010000" lon="13.009960"/>
+  <node id="12000000203" lat="46.010000" lon="13.010040"/>
+  <node id="12000000204" lat="46.010000" lon="13.016000"/>
+  <node id="12000000211" lat="46.007000" lon="13.010040"/>
+  <node id="12000000212" lat="46.010000" lon="13.010040"/>
+  <node id="12000000213" lat="46.013000" lon="13.010040"/>
+  <node id="12000000214" lat="46.010000" lon="13.014000"/>
+  <way id="301">
+    <nd ref="12000000202"/><nd ref="12000000203"/><nd ref="12000000204"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="layer" v="1"/><tag k="bridge" v="yes"/><tag k="ref" v="301"/>
+  </way>
+  <way id="302">
+    <nd ref="12000000211"/><nd ref="12000000212"/><nd ref="12000000213"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="layer" v="0"/><tag k="ref" v="302"/>
+  </way>
+  <way id="303">
+    <nd ref="12000000212"/><nd ref="12000000214"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="layer" v="0"/><tag k="ref" v="303"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0100, 46.0200)
+    bounds_b = (13.0100, 46.0000, 13.0200, 46.0200)
+    out_a, out_b, junctions, shared = _build_pair(tmp_path, xml_a, xml_b, bounds_a, bounds_b)
+
+    assert junctions["region-a"] == {12000000202, 12000000203}
+    assert junctions["region-b"] == {
+        12000000202,
+        12000000203,
+        12000000211,
+        12000000212,
+        12000000213,
+        12000000214,
+    }
+    assert shared == [12000000202, 12000000203]
+
+    w301_a = ("region-a", (46.010000, 13.004000))
+    w301_b = ("region-b", (46.010000, 13.016000))
+    assert _shortest_path_distance_exact(out_a, out_b, w301_a, w301_b) == pytest.approx(926.74, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, w301_b, w301_a) == pytest.approx(926.74, abs=0.5)
+    for underpass in (
+        ("region-b", (46.007000, 13.010040)),
+        ("region-b", (46.013000, 13.010040)),
+        ("region-b", (46.010000, 13.014000)),
+    ):
+        assert _shortest_path_distance_exact(out_a, out_b, w301_a, underpass) is None
+        assert _shortest_path_distance_exact(out_a, out_b, underpass, w301_a) is None
+
+
+def test_contract_fixture_4_close_parallel_trails(tmp_path: Path) -> None:
+    xml_a = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000301" lat="46.010000" lon="13.004000"/>
+  <node id="12000000302" lat="46.010000" lon="13.009950"/>
+  <node id="12000000303" lat="46.010000" lon="13.010050"/>
+  <node id="12000000321" lat="46.009920" lon="13.004000"/>
+  <node id="12000000322" lat="46.009920" lon="13.009950"/>
+  <node id="12000000323" lat="46.009920" lon="13.010050"/>
+  <way id="401">
+    <nd ref="12000000301"/><nd ref="12000000302"/><nd ref="12000000303"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="401"/>
+  </way>
+  <way id="405">
+    <nd ref="12000000321"/><nd ref="12000000322"/><nd ref="12000000323"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="mountain_hiking"/><tag k="ref" v="405"/>
+  </way>
+</osm>
+"""
+    xml_b = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000302" lat="46.010000" lon="13.009950"/>
+  <node id="12000000303" lat="46.010000" lon="13.010050"/>
+  <node id="12000000304" lat="46.010000" lon="13.016000"/>
+  <node id="12000000311" lat="46.010080" lon="13.010050"/>
+  <node id="12000000312" lat="46.010080" lon="13.016000"/>
+  <node id="12000000322" lat="46.009920" lon="13.009950"/>
+  <node id="12000000323" lat="46.009920" lon="13.010050"/>
+  <node id="12000000324" lat="46.009920" lon="13.016000"/>
+  <way id="401">
+    <nd ref="12000000302"/><nd ref="12000000303"/><nd ref="12000000304"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="401"/>
+  </way>
+  <way id="402">
+    <nd ref="12000000311"/><nd ref="12000000312"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="demanding_mountain_hiking"/><tag k="ref" v="402"/>
+  </way>
+  <way id="405">
+    <nd ref="12000000322"/><nd ref="12000000323"/><nd ref="12000000324"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="mountain_hiking"/><tag k="ref" v="405"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0100, 46.0200)
+    bounds_b = (13.0100, 46.0000, 13.0200, 46.0200)
+    out_a, out_b, junctions, shared = _build_pair(tmp_path, xml_a, xml_b, bounds_a, bounds_b)
+
+    assert junctions["region-a"] == {12000000302, 12000000303, 12000000322, 12000000323}
+    assert junctions["region-b"] == {12000000302, 12000000303, 12000000311, 12000000322, 12000000323}
+    assert shared == [12000000302, 12000000303, 12000000322, 12000000323]
+
+    w401_a = ("region-a", (46.010000, 13.004000))
+    w401_b = ("region-b", (46.010000, 13.016000))
+    w405_a = ("region-a", (46.009920, 13.004000))
+    w405_b = ("region-b", (46.009920, 13.016000))
+    w402_b = ("region-b", (46.010080, 13.016000))
+
+    assert _shortest_path_distance_exact(out_a, out_b, w401_a, w401_b) == pytest.approx(926.74, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, w401_b, w401_a) == pytest.approx(926.74, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, w405_a, w405_b) == pytest.approx(926.74, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, w405_b, w405_a) == pytest.approx(926.74, abs=0.5)
+
+    for src, dst in ((w401_a, w402_b), (w401_a, w405_b), (w405_a, w402_b), (w405_a, w401_b)):
+        assert _shortest_path_distance_exact(out_a, out_b, src, dst) is None
+        assert _shortest_path_distance_exact(out_a, out_b, dst, src) is None
+
+
+def test_contract_fixture_5_asymmetric_way_split(tmp_path: Path) -> None:
+    xml_a = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000401" lat="46.010000" lon="13.003000"/>
+  <node id="12000000402" lat="46.010000" lon="13.006500"/>
+  <node id="12000000403" lat="46.010000" lon="13.009900"/>
+  <node id="12000000404" lat="46.010000" lon="13.010100"/>
+  <node id="12000000407" lat="46.013000" lon="13.006500"/>
+  <way id="501">
+    <nd ref="12000000401"/><nd ref="12000000402"/><nd ref="12000000403"/><nd ref="12000000404"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="501"/>
+  </way>
+  <way id="502">
+    <nd ref="12000000402"/><nd ref="12000000407"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="502"/>
+  </way>
+</osm>
+"""
+    xml_b = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000403" lat="46.010000" lon="13.009900"/>
+  <node id="12000000404" lat="46.010000" lon="13.010100"/>
+  <node id="12000000405" lat="46.010000" lon="13.013500"/>
+  <node id="12000000406" lat="46.010000" lon="13.017000"/>
+  <node id="12000000408" lat="46.007000" lon="13.013500"/>
+  <way id="501">
+    <nd ref="12000000403"/><nd ref="12000000404"/><nd ref="12000000405"/><nd ref="12000000406"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="501"/>
+  </way>
+  <way id="503">
+    <nd ref="12000000405"/><nd ref="12000000408"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="ref" v="503"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0100, 46.0200)
+    bounds_b = (13.0100, 46.0000, 13.0200, 46.0200)
+    out_a, out_b, junctions, shared = _build_pair(tmp_path, xml_a, xml_b, bounds_a, bounds_b)
+
+    assert junctions["region-a"] == {12000000402, 12000000403, 12000000404, 12000000407}
+    assert junctions["region-b"] == {12000000403, 12000000404, 12000000405, 12000000408}
+    assert shared == [12000000403, 12000000404]
+
+    n407 = ("region-a", (46.013000, 13.006500))
+    n408 = ("region-b", (46.007000, 13.013500))
+    assert _shortest_path_distance_exact(out_a, out_b, n407, n408) == pytest.approx(1207.77, abs=0.5)
+    assert _shortest_path_distance_exact(out_a, out_b, n408, n407) == pytest.approx(1207.77, abs=0.5)
+
+
+def test_independent_single_region_rebuild_and_full_regions_config(tmp_path: Path) -> None:
+    regions_file = Path(__file__).resolve().parents[1] / "regions.json"
+    all_regions = btg.load_region_bounds(regions_file)
+    by_id = dict(all_regions)
+
+    # Overlap neighbor relation must be strictly symmetric across real regions.json.
+    neighbor_map = {
+        rid: {nb_id for nb_id, _ in btg.derive_overlap_neighbors(rid, bounds, all_regions)}
+        for rid, bounds in all_regions
+    }
+    for rid, nbs in neighbor_map.items():
+        for nb in nbs:
+            assert rid in neighbor_map[nb], f"Asymmetric neighbor relation: {rid} -> {nb}"
+
+    # Isolated regions emit zero neighbors and zero shared junctions while passing validation.
+    for isolated_id in ("mount-rainier", "chamonix-mont-blanc"):
+        assert neighbor_map[isolated_id] == set()
+        bounds = by_id[isolated_id]
+        mid_lat = (bounds[1] + bounds[3]) / 2.0
+        mid_lon = (bounds[0] + bounds[2]) / 2.0
+        iso_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000009001" lat="{mid_lat:.6f}" lon="{mid_lon:.6f}"/>
+  <node id="12000009002" lat="{mid_lat:.6f}" lon="{mid_lon + 0.005:.6f}"/>
+  <way id="900">
+    <nd ref="12000009001"/><nd ref="12000009002"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/>
+  </way>
+</osm>
+"""
+        pbf = tmp_path / f"{isolated_id}.osm"
+        pbf.write_text(iso_xml, encoding="utf-8")
+        out = tmp_path / f"{isolated_id}-graph.sqlite"
+        counts = btg.build_graph(
+            pbf,
+            bounds,
+            None,
+            out,
+            _flat_elevation,
+            isolated_id,
+            emit_junctions=True,
+            regions_file=regions_file,
+        )
+        assert counts["junctions"] == 0
+        assert counts["junction_neighbors"] == 0
+        with sqlite3.connect(out) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+            assert meta["junction_count"] == "0"
+            assert meta["junction_source_snapshot"].startswith("pbf-sha256:")
+            assert conn.execute("SELECT COUNT(*) FROM junction_coverage").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM shared_junctions").fetchone()[0] == 0
+            btg.validate_junction_extension(
+                conn,
+                isolated_id,
+                btg.quantize_bounds_e6(bounds),
+                round(btg.JUNCTION_OVERLAP_BUFFER_DEG * btg.COORD_SCALE),
+            )
+
+    # Rebuilding region-a independently with an extra distant region yields identical join keys and fingerprint.
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000001" lat="46.010000" lon="13.002000"/>
+  <node id="12000000002" lat="46.010000" lon="13.007000"/>
+  <node id="12000000003" lat="46.010000" lon="13.010000"/>
+  <node id="12000000004" lat="46.010000" lon="13.013000"/>
+  <node id="12000000005" lat="46.010000" lon="13.018000"/>
+  <way id="101">
+    <nd ref="12000000001"/><nd ref="12000000002"/><nd ref="12000000003"/><nd ref="12000000004"/><nd ref="12000000005"/>
+    <tag k="highway" v="path"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0120, 46.0200)
+    bounds_b = (13.0080, 46.0000, 13.0200, 46.0200)
+    out_a1, _out_b1, j1, s1 = _build_pair(tmp_path / "run1", xml, xml, bounds_a, bounds_b)
+    out_a2, _out_b2, j2, s2 = _build_pair(
+        tmp_path / "run2",
+        xml,
+        xml,
+        bounds_a,
+        bounds_b,
+        extra_regions=[("far-region", (1.0, 40.0, 2.0, 41.0))],
+        source_snapshot_a="osm:2026-12-25t00:00:00z",
+    )
+    assert j1 == j2
+    assert s1 == s2
+    with sqlite3.connect(out_a1) as c1, sqlite3.connect(out_a2) as c2:
+        fp1 = dict(c1.execute("SELECT key, value FROM meta"))["junction_coverage_fingerprint"]
+        fp2 = dict(c2.execute("SELECT key, value FROM meta"))["junction_coverage_fingerprint"]
+        assert fp1 == fp2
+
+
+def test_extended_graph_preserves_local_trails_pois_and_legacy_v1_reader(tmp_path: Path) -> None:
+    pbf = tmp_path / "test.osm"
+    pbf.write_text(OSM_XML, encoding="utf-8")
+    places = tmp_path / "places.json"
+    places.write_text(
+        json.dumps(
+            [
+                {"n": "Rifugio Vicino", "c": "alpine_hut", "lat": 46.0004, "lon": 13.0082, "e": 1900},
+                {"n": "Cima Lontana", "c": "peak", "lat": 46.08, "lon": 13.08},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    plain_path = tmp_path / "plain.sqlite"
+    ext_path = tmp_path / "extended.sqlite"
+    # Distant neighbor does not intersect OSM_XML interior ways.
+    region_bounds = [
+        ("test-region", BOUNDS),
+        ("east-neighbor", (13.1000, 45.9, 13.3000, 46.1)),
+    ]
+
+    btg.build_graph(pbf, BOUNDS, places, plain_path, slope_elevation, "test-region")
+    btg.build_graph(
+        pbf,
+        BOUNDS,
+        places,
+        ext_path,
+        slope_elevation,
+        "test-region",
+        emit_junctions=True,
+        region_bounds=region_bounds,
+        source_snapshot="osm:2026-12-24t00:00:00z",
+    )
+
+    with sqlite3.connect(plain_path) as plain, sqlite3.connect(ext_path) as ext:
+        # Plain v1 emits no extension tables or metadata.
+        plain_tables = {r[0] for r in plain.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert "shared_junctions" not in plain_tables
+        assert "junction_coverage" not in plain_tables
+        plain_meta = dict(plain.execute("SELECT key, value FROM meta"))
+        assert not any(k.startswith("junction_") for k in plain_meta)
+
+        # Core edges, nodes, and POIs stay identical.
+        assert plain.execute(
+            "SELECT id, from_node, to_node, length_m, ascent_m, descent_m, grade, surface, ref, name, geometry FROM edges ORDER BY id"
+        ).fetchall() == ext.execute(
+            "SELECT id, from_node, to_node, length_m, ascent_m, descent_m, grade, surface, ref, name, geometry FROM edges ORDER BY id"
+        ).fetchall()
+        assert plain.execute("SELECT * FROM nodes ORDER BY id").fetchall() == ext.execute(
+            "SELECT * FROM nodes ORDER BY id"
+        ).fetchall()
+        assert plain.execute("SELECT * FROM pois ORDER BY id").fetchall() == ext.execute(
+            "SELECT * FROM pois ORDER BY id"
+        ).fetchall()
+
+        # Simulate GraphInventoryReader.kt whitelisted legacy meta query.
+        whitelist = ("schema_version", "region_id", "bbox", "node_count", "edge_count", "poi_count", "cell_size_deg")
+        placeholders = ",".join("?" for _ in whitelist)
+        ext_meta = dict(
+            ext.execute(f"SELECT key, value FROM meta WHERE key IN ({placeholders})", whitelist).fetchall()
+        )
+        assert ext_meta["schema_version"] == "1"
+        assert ext_meta["region_id"] == "test-region"
+        assert ext_meta["node_count"] == plain_meta["node_count"]
+        assert ext_meta["edge_count"] == plain_meta["edge_count"]
+        assert ext_meta["poi_count"] == plain_meta["poi_count"]
+
+        # Verify query plans and absence of redundant SQLite autoindexes.
+        idx_names = [
+            r[0]
+            for r in ext.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'shared_junctions'"
+            ).fetchall()
+        ]
+        assert idx_names == ["idx_shared_junctions_node_id"]
+        plan_by_node = ext.execute(
+            "EXPLAIN QUERY PLAN SELECT osm_node_id FROM shared_junctions WHERE node_id IN (1, 2)"
+        ).fetchall()
+        assert any("COVERING INDEX idx_shared_junctions_node_id" in row[3] for row in plan_by_node)
+        plan_by_osm = ext.execute(
+            "EXPLAIN QUERY PLAN SELECT node_id, lat_e6, lon_e6 FROM shared_junctions WHERE osm_node_id IN (1, 2)"
+        ).fetchall()
+        assert any("INTEGER PRIMARY KEY" in row[3] for row in plan_by_osm)
+
+
+def test_oversized_graph_rejected_and_removed(tmp_path: Path) -> None:
+    pbf = tmp_path / "test.osm"
+    pbf.write_text(OSM_XML, encoding="utf-8")
+    out = tmp_path / "tiny-cap.sqlite"
+    with pytest.raises(RuntimeError, match="byte limit"):
+        btg.build_graph(
+            pbf,
+            BOUNDS,
+            None,
+            out,
+            slope_elevation,
+            "test-region",
+            emit_junctions=True,
+            region_bounds=[("test-region", BOUNDS)],
+            max_graph_bytes=1024,
+        )
+    assert not out.exists()
+
+
+def test_validate_junction_extension_rejects_corruption(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="crinale-fixture">
+  <node id="12000000001" lat="46.010000" lon="13.002000"/>
+  <node id="12000000002" lat="46.010000" lon="13.010000"/>
+  <node id="12000000003" lat="46.010000" lon="13.018000"/>
+  <way id="101">
+    <nd ref="12000000001"/><nd ref="12000000002"/><nd ref="12000000003"/>
+    <tag k="highway" v="path"/>
+  </way>
+</osm>
+"""
+    bounds_a = (13.0000, 46.0000, 13.0120, 46.0200)
+    bounds_b = (13.0080, 46.0000, 13.0200, 46.0200)
+    self_e6 = btg.quantize_bounds_e6(bounds_a)
+    buffer_e6 = round(btg.JUNCTION_OVERLAP_BUFFER_DEG * btg.COORD_SCALE)
+    out_a, _out_b, _junctions, _shared = _build_pair(tmp_path, xml, xml, bounds_a, bounds_b)
+
+    cases = [
+        ("UPDATE meta SET value = '0000' WHERE key = 'junction_coverage_fingerprint'", "fingerprint"),
+        ("UPDATE meta SET value = '999' WHERE key = 'junction_count'", "junction_count"),
+        ("UPDATE meta SET value = 'BAD SNAPSHOT!' WHERE key = 'junction_source_snapshot'", "source_snapshot"),
+        ("UPDATE shared_junctions SET lat_e6 = lat_e6 + 1", "Coordinate mismatch"),
+    ]
+    for sql, expected_error in cases:
+        tampered = tmp_path / f"tampered-{hash(sql) & 0xFFFF}.sqlite"
+        tampered.write_bytes(out_a.read_bytes())
+        with sqlite3.connect(tampered) as conn:
+            conn.execute(sql)
+            conn.commit()
+            with pytest.raises(ValueError, match=expected_error):
+                btg.validate_junction_extension(conn, "region-a", self_e6, buffer_e6)

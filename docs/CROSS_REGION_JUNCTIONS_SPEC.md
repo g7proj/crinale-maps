@@ -1,6 +1,6 @@
 # Versioned Cross-Region Junctions Specification (Extension v1)
 
-**Status:** Specified (P2-01) — ready for generator implementation (P2-02) and Android reader implementation (P2-03).  
+**Status:** Generator implemented behind opt-in `--emit-junctions` (P2-02, disabled by default in CI until P2-05/P2-06); ready for Android reader implementation (P2-03).  
 **Applies to:** `<region>-graph.sqlite` (core schema version `1`) produced by `tools/mapgen/build_trail_graph.py` and consumed by Crinale (`:data` / `:domain`).
 
 ---
@@ -28,7 +28,7 @@ When the extension is emitted (opt-in flag in P2-02), the generator writes the f
 | Key | Format / Allowed Values | Purpose |
 | --- | --- | --- |
 | `junction_ext_version` | `"1"` (positive base-10 integer) | Version of this additive extension, independent of `meta.schema_version` (`"1"`). |
-| `junction_source_snapshot` | ASCII `^[a-z0-9][a-z0-9:._-]{0,127}$` (`<= 128` bytes) | Provenance identifier: `osm:<osm_timestamp>` when the assembled PBF header has a valid `osmosis_replication_timestamp`; otherwise `pbf-sha256:<64-char-hex>` of the assembled input PBF. Generators may accept an explicit override for coordinated CI builds. Differing snapshots across regions do **not** prevent joining during partial builds. |
+| `junction_source_snapshot` | ASCII `^[a-z0-9][a-z0-9:._-]{0,127}$` (`<= 128` bytes) | Provenance identifier: `osm:<osm_timestamp>` (lowercased) when the assembled PBF header has a valid `osmosis_replication_timestamp`; otherwise `pbf-sha256:<64-char-hex>` of the assembled input PBF. Generators may accept an explicit override for coordinated CI builds. Differing snapshots across regions do **not** prevent joining during partial builds. |
 | `junction_coverage_fingerprint` | 64-char lowercase hex SHA-256 (`^[0-9a-f]{64}$`) | Digest of the canonical UTF-8 coverage payload defined below. Detects stale or tampered `junction_coverage` rows. |
 | `junction_overlap_buffer_deg` | `"0.005"` (decimal degrees, `buffer_e6 = 5000`) | Symmetric buffer (~555.98 m latitude / ~386.21 m longitude at 46°N) used to identify overlap neighbors and overlap zones. |
 | `junction_completeness` | `"complete"` | Declares whether all neighbors and boundary-straddling vertices were processed. Only `"complete"` qualifies a region for exact-only joining; any other value is treated as `INCOMPLETE_V1`. |
@@ -140,13 +140,13 @@ Any generated artifact exceeding `MAX_GRAPH_BYTES` or any table cap must fail th
 ## 5. Overlap Derivation & Boundary-Crossing Promotion (Generator Contract)
 
 1. **Complete configuration required:** Always derive overlap neighbors from the **complete** `regions.json` configuration, even during a single-region build.
-2. **Symmetric neighbor predicate:** Region `Q != R` is an overlap neighbor of `R` if and only if `expand(B_R, OVERLAP_BUFFER_DEG)` intersects `B_Q` (closed intervals, `OVERLAP_BUFFER_DEG = 0.005`), where `expand([min_lon, min_lat, max_lon, max_lat], b) = [min_lon - b, min_lat - b, max_lon + b, max_lat + b]`.
+2. **Symmetric neighbor predicate:** All overlap and boundary comparisons use exact integer microdegree (`e6`) arithmetic (`round(deg * 1_000_000)`). Region `Q != R` is an overlap neighbor of `R` if and only if `expand(B_R, OVERLAP_BUFFER_DEG)` intersects `B_Q` (closed intervals, `OVERLAP_BUFFER_DEG = 0.005`), where `expand([min_lon, min_lat, max_lon, max_lat], b) = [min_lon - b, min_lat - b, max_lon + b, max_lat + b]`.
 3. **Symmetric overlap zone:** For each neighbor `Q`, define:
    ```text
    Z(R, Q) = expand(B_R, OVERLAP_BUFFER_DEG) ∩ expand(B_Q, OVERLAP_BUFFER_DEG)
    ```
    Because `Z(R, Q) == Z(Q, R)`, both sides evaluate the exact same geographic box independently.
-4. **Boundary-crossing vertex promotion:** Before `simplify_polyline`, for every walkable way `W = [n_0, ..., n_k]` in `R` and every box `B` in `{B_R} ∪ {B_Q : Q ∈ neighbors(R)}`, whenever two consecutive vertices `(n_{i-1}, n_i)` straddle the closed boundary of `B` (`in_bounds(n_{i-1}, B) != in_bounds(n_i, B)`), promote **both** `n_{i-1}` and `n_i` to mandatory way-split endpoints (graph nodes). Because `simplify_polyline` preserves segment endpoints, promoted vertices survive simplification with their exact OSM coordinates.
+4. **Boundary-crossing vertex promotion:** Before `simplify_polyline`, for every walkable way `W = [n_0, ..., n_k]` in `R`, promote both endpoints of any consecutive vertex pair `(n_{i-1}, n_i)` that straddles a closed neighbor boundary `B_Q` (`Q ∈ neighbors(R)`), or that straddles the closed self boundary `B_R` while the segment bounding box intersects `expand(B_Q, OVERLAP_BUFFER_DEG)` for at least one neighbor `Q`. Scoping self-boundary promotion preserves symmetry while leaving unrelated outer edges and isolated regions untouched. Because `simplify_polyline` preserves segment endpoints, promoted vertices survive simplification with their exact OSM coordinates.
 5. **Identity retention through pruning and remapping:** Carry each node's 64-bit `osm_node_id` through `split_ways`, `simplify_polyline`, `prune_far_roads`, `MIN_COMPONENT_LENGTH_M` filtering, and dense 1-based `node_id` remapping.
 6. **Emission rule:** Emit a row in `shared_junctions` for every surviving graph node `v` in `nodes` that either:
    - lies inside the closed box `Z(R, Q)` for at least one neighbor `Q ∈ neighbors(R)`, **or**

@@ -11,6 +11,10 @@ Schema (read-only for the app):
   edge_cells(cell, edge_id)   spatial grid: cell = lat_idx * 1_000_000 + lon_idx, idx = floor((coord+offset)/cell_size)
   pois(id, name, kind, lat_e6, lon_e6, ele, node_id)
 
+Optional additive extension (``--emit-junctions``, see ``docs/CROSS_REGION_JUNCTIONS_SPEC.md``):
+  junction_coverage(neighbor_region_id, min_lon_e6, min_lat_e6, max_lon_e6, max_lat_e6)
+  shared_junctions(osm_node_id, node_id, lat_e6, lon_e6) + unique covering index idx_shared_junctions_node_id
+
 ``edges.geometry`` BLOB: unsigned LEB128 varints. ``count`` then, per vertex, zigzag deltas of
 (lat_e6, lon_e6, ele_m) relative to the previous vertex (the first one relative to 0,0,0).
 Direction follows ``from_node`` -> ``to_node``; first/last vertices equal the end nodes.
@@ -20,11 +24,14 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
+import heapq
 import json
 import math
-import heapq
+import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
 from array import array
@@ -44,6 +51,19 @@ from extract_hiking_and_places import (  # noqa: E402
 )
 
 SCHEMA_VERSION = 1
+JUNCTION_EXT_VERSION = 1
+JUNCTION_OVERLAP_BUFFER_DEG = 0.005
+JUNCTION_COMPLETENESS_COMPLETE = "complete"
+MAX_JUNCTION_ROWS = 500_000
+MAX_JUNCTION_NEIGHBORS = 64
+MAX_META_VALUE_LENGTH = 256
+MAX_SOURCE_SNAPSHOT_LENGTH = 128
+MAX_REGION_ID_LENGTH = 64
+MAX_INT64 = (1 << 63) - 1
+REGION_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+SOURCE_SNAPSHOT_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,127}$")
+DEFAULT_REGIONS_FILE = Path(__file__).resolve().parent / "regions.json"
+COORD_SCALE = 1_000_000
 CELL_SIZE_DEG = 0.0025
 LAT_OFFSET = 90.0
 LON_OFFSET = 180.0
@@ -63,7 +83,209 @@ WALKABLE_HIGHWAYS = PATH_HIGHWAYS | TRACK_HIGHWAYS | ROAD_HIGHWAYS
 BLOCKED_ACCESS = {"private", "no"}
 ALLOWED_FOOT = {"yes", "designated", "permissive"}
 
+Bounds = tuple[float, float, float, float]
+BoundsE6 = tuple[int, int, int, int]
 ElevationFn = Callable[[float, float], float]
+
+
+def quantize_bounds_e6(bounds: Bounds) -> BoundsE6:
+    """Rounds WGS84 (min_lon, min_lat, max_lon, max_lat) bounds to microdegree integers."""
+    if len(bounds) != 4:
+        raise ValueError(f"Expected 4 bounds values, got {len(bounds)}")
+    min_lon_e6, min_lat_e6, max_lon_e6, max_lat_e6 = (round(float(v) * COORD_SCALE) for v in bounds)
+    if not (-180_000_000 <= min_lon_e6 < max_lon_e6 <= 180_000_000):
+        raise ValueError(f"Invalid longitude bounds (e6): {(min_lon_e6, max_lon_e6)}")
+    if not (-90_000_000 <= min_lat_e6 < max_lat_e6 <= 90_000_000):
+        raise ValueError(f"Invalid latitude bounds (e6): {(min_lat_e6, max_lat_e6)}")
+    return (min_lon_e6, min_lat_e6, max_lon_e6, max_lat_e6)
+
+
+def expand_bounds_e6(bounds_e6: BoundsE6, buffer_e6: int) -> BoundsE6:
+    """Expands microdegree bounds symmetrically by ``buffer_e6``."""
+    return (
+        bounds_e6[0] - buffer_e6,
+        bounds_e6[1] - buffer_e6,
+        bounds_e6[2] + buffer_e6,
+        bounds_e6[3] + buffer_e6,
+    )
+
+
+def bounds_intersect_e6(a: BoundsE6, b: BoundsE6) -> bool:
+    """Returns True when two closed microdegree bounding boxes intersect."""
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+def intersect_bounds_e6(a: BoundsE6, b: BoundsE6) -> BoundsE6 | None:
+    """Returns the closed intersection of two microdegree boxes, or None if disjoint."""
+    if not bounds_intersect_e6(a, b):
+        return None
+    return (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+
+
+def point_in_bounds_e6(lat_e6: int, lon_e6: int, box: BoundsE6) -> bool:
+    """Returns True when a microdegree point lies inside a closed bounding box."""
+    return box[0] <= lon_e6 <= box[2] and box[1] <= lat_e6 <= box[3]
+
+
+def load_region_bounds(regions_file: Path) -> list[tuple[str, Bounds]]:
+    """Loads validated (region_id, bounds) pairs from a regions.json configuration file."""
+    raw = json.loads(regions_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"Expected non-empty JSON list in {regions_file}")
+    seen: set[str] = set()
+    result: list[tuple[str, Bounds]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Expected object entry in {regions_file}")
+        region_id = entry.get("id")
+        if not isinstance(region_id, str) or not REGION_ID_RE.match(region_id):
+            raise ValueError(f"Invalid region id: {region_id!r}")
+        if region_id in seen:
+            raise ValueError(f"Duplicate region id: {region_id}")
+        seen.add(region_id)
+        bounds_raw = entry.get("bounds")
+        if not isinstance(bounds_raw, list) or len(bounds_raw) != 4:
+            raise ValueError(f"Region '{region_id}' must define 4-element bounds")
+        bounds = (float(bounds_raw[0]), float(bounds_raw[1]), float(bounds_raw[2]), float(bounds_raw[3]))
+        quantize_bounds_e6(bounds)
+        result.append((region_id, bounds))
+    return result
+
+
+def derive_overlap_neighbors(
+    region_id: str,
+    bounds: Bounds,
+    all_regions: list[tuple[str, Bounds]],
+    buffer_deg: float = JUNCTION_OVERLAP_BUFFER_DEG,
+) -> list[tuple[str, BoundsE6]]:
+    """Derives sorted symmetric overlap neighbors from the complete region list."""
+    if not REGION_ID_RE.match(region_id):
+        raise ValueError(f"Invalid region id: {region_id!r}")
+    if not math.isfinite(buffer_deg) or buffer_deg <= 0.0:
+        raise ValueError(f"Invalid overlap buffer_deg: {buffer_deg!r}")
+    buffer_e6 = round(buffer_deg * COORD_SCALE)
+    if buffer_e6 <= 0:
+        raise ValueError(f"Overlap buffer rounds to non-positive microdegrees: {buffer_deg!r}")
+    self_e6 = quantize_bounds_e6(bounds)
+    expanded_self = expand_bounds_e6(self_e6, buffer_e6)
+
+    seen: set[str] = set()
+    neighbors: list[tuple[str, BoundsE6]] = []
+    for other_id, other_bounds in all_regions:
+        if not REGION_ID_RE.match(other_id):
+            raise ValueError(f"Invalid neighbor region id: {other_id!r}")
+        if other_id in seen:
+            raise ValueError(f"Duplicate region id in configuration: {other_id}")
+        seen.add(other_id)
+        other_e6 = quantize_bounds_e6(other_bounds)
+        if other_id == region_id:
+            if other_e6 != self_e6:
+                raise ValueError(f"Bounds mismatch for region '{region_id}': {self_e6} != {other_e6}")
+            continue
+        if bounds_intersect_e6(expanded_self, other_e6):
+            neighbors.append((other_id, other_e6))
+
+    neighbors.sort(key=lambda item: item[0])
+    if len(neighbors) > MAX_JUNCTION_NEIGHBORS:
+        raise ValueError(f"Region '{region_id}' has {len(neighbors)} neighbors, exceeding {MAX_JUNCTION_NEIGHBORS}")
+    return neighbors
+
+
+def compute_coverage_fingerprint(
+    region_id: str,
+    self_e6: BoundsE6,
+    buffer_e6: int,
+    neighbors: list[tuple[str, BoundsE6]],
+) -> str:
+    """Computes the canonical SHA-256 fingerprint for junction coverage metadata."""
+    lines = [
+        "crinale-junction-coverage-v1",
+        f"self:{region_id}:{self_e6[0]},{self_e6[1]},{self_e6[2]},{self_e6[3]}",
+        f"buffer_e6:{buffer_e6}",
+    ]
+    for neighbor_id, nb_e6 in sorted(neighbors, key=lambda item: item[0]):
+        lines.append(f"neighbor:{neighbor_id}:{nb_e6[0]},{nb_e6[1]},{nb_e6[2]},{nb_e6[3]}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _sha256_file_hex(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_source_snapshot(
+    pbf_path: Path,
+    osm_timestamp: str,
+    explicit_snapshot: str | None = None,
+) -> str:
+    """Resolves a validated provenance identifier for ``junction_source_snapshot``."""
+    if explicit_snapshot is not None:
+        cleaned = explicit_snapshot.strip()
+        if not SOURCE_SNAPSHOT_RE.match(cleaned):
+            raise ValueError(f"Invalid source snapshot: {explicit_snapshot!r}")
+        return cleaned
+    ts = osm_timestamp.strip().lower()
+    if ts:
+        candidate = f"osm:{ts}"
+        if SOURCE_SNAPSHOT_RE.match(candidate):
+            return candidate
+    return f"pbf-sha256:{_sha256_file_hex(pbf_path)}"
+
+
+def find_boundary_straddling_nodes(
+    ways: list[dict],
+    self_e6: BoundsE6,
+    neighbors: list[tuple[str, BoundsE6]],
+    buffer_e6: int,
+) -> set[int]:
+    """Finds OSM node IDs whose consecutive way segments straddle a relevant region boundary.
+
+    Neighbor boundaries promote both endpoints unconditionally. Self-boundary crossings promote
+    both endpoints only when the straddling segment intersects an expanded neighbor box, preserving
+    symmetry with adjacent regions while leaving unrelated outer edges and isolated regions untouched.
+    """
+    if not neighbors:
+        return set()
+    neighbor_boxes = [nb_e6 for _, nb_e6 in neighbors]
+    expanded_neighbors = [expand_bounds_e6(nb_e6, buffer_e6) for nb_e6 in neighbor_boxes]
+    promoted: set[int] = set()
+    for way in ways:
+        ids = way["node_ids"]
+        coords = way["coords"]
+        prev_id = ids[0]
+        prev_lat_e6 = round(coords[0][0] * COORD_SCALE)
+        prev_lon_e6 = round(coords[0][1] * COORD_SCALE)
+        for index in range(1, len(ids)):
+            curr_id = ids[index]
+            curr_lat_e6 = round(coords[index][0] * COORD_SCALE)
+            curr_lon_e6 = round(coords[index][1] * COORD_SCALE)
+            straddles = False
+            for nb_box in neighbor_boxes:
+                if point_in_bounds_e6(prev_lat_e6, prev_lon_e6, nb_box) != point_in_bounds_e6(
+                    curr_lat_e6, curr_lon_e6, nb_box
+                ):
+                    straddles = True
+                    break
+            if not straddles and point_in_bounds_e6(prev_lat_e6, prev_lon_e6, self_e6) != point_in_bounds_e6(
+                curr_lat_e6, curr_lon_e6, self_e6
+            ):
+                seg_box = (
+                    min(prev_lon_e6, curr_lon_e6),
+                    min(prev_lat_e6, curr_lat_e6),
+                    max(prev_lon_e6, curr_lon_e6),
+                    max(prev_lat_e6, curr_lat_e6),
+                )
+                if any(bounds_intersect_e6(seg_box, exp_box) for exp_box in expanded_neighbors):
+                    straddles = True
+            if straddles:
+                promoted.add(prev_id)
+                promoted.add(curr_id)
+            prev_id, prev_lat_e6, prev_lon_e6 = curr_id, curr_lat_e6, curr_lon_e6
+    return promoted
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -380,8 +602,8 @@ def cells_for_polyline(points: list[tuple[float, float]]) -> set[int]:
     return cells
 
 
-def split_ways(ways: list[dict]):
-    """Splits ways at junctions/endpoints. Returns (osm_id -> (lat, lon), segments)."""
+def split_ways(ways: list[dict], forced_split_osm_ids: set[int] | None = None):
+    """Splits ways at junctions, endpoints, and optional forced OSM node IDs."""
     usage: Counter[int] = Counter()
     for way in ways:
         usage.update(way["node_ids"])
@@ -392,7 +614,8 @@ def split_ways(ways: list[dict]):
         last = len(ids) - 1
         start = 0
         for index in range(1, last + 1):
-            if index == last or usage[ids[index]] > 1:
+            is_forced = forced_split_osm_ids is not None and ids[index] in forced_split_osm_ids
+            if index == last or usage[ids[index]] > 1 or is_forced:
                 seg_ids = ids[start : index + 1]
                 seg_coords = coords[start : index + 1]
                 positions[seg_ids[0]] = seg_coords[0]
@@ -402,23 +625,159 @@ def split_ways(ways: list[dict]):
     return positions, segments
 
 
+def validate_junction_extension(
+    conn: sqlite3.Connection,
+    expected_region_id: str,
+    expected_self_e6: BoundsE6,
+    expected_buffer_e6: int,
+) -> dict[str, int]:
+    """Validates extension v1 metadata, tables, indexes, bounds, FKs, and coordinate consistency."""
+    meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    for key, value in meta.items():
+        if len(str(value).encode("utf-8")) > MAX_META_VALUE_LENGTH:
+            raise ValueError(f"Meta value for '{key}' exceeds {MAX_META_VALUE_LENGTH} UTF-8 bytes")
+
+    required_keys = (
+        "junction_ext_version",
+        "junction_source_snapshot",
+        "junction_coverage_fingerprint",
+        "junction_overlap_buffer_deg",
+        "junction_completeness",
+        "junction_count",
+    )
+    for key in required_keys:
+        if key not in meta:
+            raise ValueError(f"Missing required junction meta key: {key}")
+
+    if meta["junction_ext_version"] != str(JUNCTION_EXT_VERSION):
+        raise ValueError(f"Unexpected junction_ext_version: {meta['junction_ext_version']!r}")
+    if meta["junction_completeness"] != JUNCTION_COMPLETENESS_COMPLETE:
+        raise ValueError(f"Unexpected junction_completeness: {meta['junction_completeness']!r}")
+    if not SOURCE_SNAPSHOT_RE.match(meta["junction_source_snapshot"]):
+        raise ValueError(f"Invalid junction_source_snapshot: {meta['junction_source_snapshot']!r}")
+
+    try:
+        meta_buffer_e6 = round(float(meta["junction_overlap_buffer_deg"]) * COORD_SCALE)
+    except ValueError as error:
+        raise ValueError(f"Invalid junction_overlap_buffer_deg: {meta['junction_overlap_buffer_deg']!r}") from error
+    if meta_buffer_e6 != expected_buffer_e6:
+        raise ValueError(f"Overlap buffer mismatch: {meta_buffer_e6} != {expected_buffer_e6}")
+
+    node_count = int(meta["node_count"])
+    junction_count = int(meta["junction_count"])
+    if junction_count < 0 or junction_count > MAX_JUNCTION_ROWS or junction_count > node_count:
+        raise ValueError(f"Invalid junction_count: {junction_count} (node_count={node_count})")
+
+    index_rows = conn.execute(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'shared_junctions'"
+    ).fetchall()
+    index_names = [row[0] for row in index_rows]
+    if index_names != ["idx_shared_junctions_node_id"]:
+        raise ValueError(f"Unexpected indexes on shared_junctions: {index_names}")
+    indexed_cols = [
+        row[2] for row in conn.execute("PRAGMA index_info('idx_shared_junctions_node_id')").fetchall()
+    ]
+    if indexed_cols != ["node_id"]:
+        raise ValueError(f"Unexpected columns in idx_shared_junctions_node_id: {indexed_cols}")
+
+    coverage_rows = conn.execute(
+        "SELECT neighbor_region_id, min_lon_e6, min_lat_e6, max_lon_e6, max_lat_e6 FROM junction_coverage"
+    ).fetchall()
+    if len(coverage_rows) > MAX_JUNCTION_NEIGHBORS:
+        raise ValueError(f"junction_coverage has {len(coverage_rows)} rows, exceeding {MAX_JUNCTION_NEIGHBORS}")
+    neighbors: list[tuple[str, BoundsE6]] = []
+    prev_neighbor: str | None = None
+    for nb_id, min_lon, min_lat, max_lon, max_lat in coverage_rows:
+        if not REGION_ID_RE.match(nb_id) or nb_id == expected_region_id:
+            raise ValueError(f"Invalid neighbor_region_id in junction_coverage: {nb_id!r}")
+        if prev_neighbor is not None and nb_id <= prev_neighbor:
+            raise ValueError(f"junction_coverage not strictly sorted ascending: {prev_neighbor!r} >= {nb_id!r}")
+        prev_neighbor = nb_id
+        neighbors.append((nb_id, (min_lon, min_lat, max_lon, max_lat)))
+
+    expected_fp = compute_coverage_fingerprint(expected_region_id, expected_self_e6, expected_buffer_e6, neighbors)
+    if meta["junction_coverage_fingerprint"] != expected_fp:
+        raise ValueError("junction_coverage_fingerprint mismatch")
+
+    junction_rows = conn.execute(
+        "SELECT osm_node_id, node_id, lat_e6, lon_e6 FROM shared_junctions"
+    ).fetchall()
+    if len(junction_rows) != junction_count:
+        raise ValueError(f"junction_count mismatch: meta={junction_count}, rows={len(junction_rows)}")
+    prev_osm = 0
+    seen_nodes: set[int] = set()
+    for osm_id, node_id, lat_e6, lon_e6 in junction_rows:
+        if osm_id <= 0 or osm_id > MAX_INT64 or osm_id <= prev_osm:
+            raise ValueError(f"Invalid or unsorted osm_node_id in shared_junctions: {osm_id}")
+        if node_id < 1 or node_id > node_count or node_id in seen_nodes:
+            raise ValueError(f"Invalid or duplicate node_id in shared_junctions: {node_id}")
+        node_row = conn.execute("SELECT lat_e6, lon_e6 FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if node_row is None or node_row != (lat_e6, lon_e6):
+            raise ValueError(f"Coordinate mismatch for shared_junctions node_id={node_id}")
+        prev_osm = osm_id
+        seen_nodes.add(node_id)
+
+    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_errors:
+        raise ValueError(f"Foreign key violations detected: {fk_errors[:5]}")
+    integrity = conn.execute("PRAGMA integrity_check").fetchall()
+    if integrity != [("ok",)]:
+        raise ValueError(f"SQLite integrity check failed: {integrity}")
+
+    return {"junctions": junction_count, "junction_neighbors": len(neighbors)}
+
+
 def build_graph(
     pbf_path: Path,
-    bounds: tuple[float, float, float, float],
+    bounds: Bounds,
     places_path: Path | None,
     output_path: Path,
     elevation: ElevationFn,
     region_id: str,
+    *,
+    emit_junctions: bool = False,
+    regions_file: Path | None = None,
+    region_bounds: list[tuple[str, Bounds]] | None = None,
+    source_snapshot: str | None = None,
+    overlap_buffer_deg: float = JUNCTION_OVERLAP_BUFFER_DEG,
+    max_graph_bytes: int = MAX_GRAPH_BYTES,
 ) -> dict[str, int]:
+    started = time.perf_counter()
+    self_e6 = quantize_bounds_e6(bounds)
+    buffer_e6 = round(overlap_buffer_deg * COORD_SCALE)
+    neighbors: list[tuple[str, BoundsE6]] = []
+    overlap_zones_e6: list[BoundsE6] = []
+
+    if emit_junctions:
+        all_regions = (
+            region_bounds
+            if region_bounds is not None
+            else load_region_bounds(regions_file or DEFAULT_REGIONS_FILE)
+        )
+        if region_bounds is None and not any(rid == region_id for rid, _ in all_regions):
+            raise ValueError(f"Region '{region_id}' not found in {regions_file or DEFAULT_REGIONS_FILE}")
+        neighbors = derive_overlap_neighbors(region_id, bounds, all_regions, buffer_deg=overlap_buffer_deg)
+        expanded_self = expand_bounds_e6(self_e6, buffer_e6)
+        for _, nb_e6 in neighbors:
+            zone = intersect_bounds_e6(expanded_self, expand_bounds_e6(nb_e6, buffer_e6))
+            if zone is not None:
+                overlap_zones_e6.append(zone)
+
     rel_collector = RelationCollector()
     rel_collector.apply_file(str(pbf_path), locations=False)
     collector = WayCollector(bounds, rel_collector.rel_by_way)
     collector.apply_file(str(pbf_path), locations=True, idx="flex_mem")
 
-    positions, segments = split_ways(collector.ways)
+    promoted_osm_ids = (
+        find_boundary_straddling_nodes(collector.ways, self_e6, neighbors, buffer_e6)
+        if emit_junctions
+        else set()
+    )
+    positions, segments = split_ways(collector.ways, promoted_osm_ids or None)
     node_ids: dict[int, int] = {}
     node_rows: list[tuple[int, int, int, int]] = []
     node_coords: list[tuple[float, float]] = []
+    old_to_osm: list[int] = []
 
     def graph_node(osm_id: int) -> int:
         existing = node_ids.get(osm_id)
@@ -428,8 +787,9 @@ def build_graph(
         ele = round(elevation(lat, lon))
         new_id = len(node_rows) + 1
         node_ids[osm_id] = new_id
-        node_rows.append((new_id, round(lat * 1e6), round(lon * 1e6), ele))
+        node_rows.append((new_id, round(lat * COORD_SCALE), round(lon * COORD_SCALE), ele))
         node_coords.append((lat, lon))
+        old_to_osm.append(osm_id)
         return new_id
 
     edges = []
@@ -440,7 +800,7 @@ def build_graph(
         coords = simplify_polyline(coords)
         eles = [elevation(lat, lon) for lat, lon in coords]
         ascent, descent = ascent_descent(eles)
-        vertices = [(round(lat * 1e6), round(lon * 1e6), round(e)) for (lat, lon), e in zip(coords, eles)]
+        vertices = [(round(lat * COORD_SCALE), round(lon * COORD_SCALE), round(e)) for (lat, lon), e in zip(coords, eles)]
         edges.append((way, graph_node(from_osm), graph_node(to_osm), coords, length, ascent, descent, vertices))
 
     edges = prune_far_roads(edges)
@@ -455,6 +815,9 @@ def build_graph(
     kept = [e for e in edges if component_length[union.find(e[1])] >= MIN_COMPONENT_LENGTH_M]
     used_nodes = sorted({e[1] for e in kept} | {e[2] for e in kept})
     remap = {old: new for new, old in enumerate(used_nodes, start=1)}
+
+    osm_timestamp = read_osm_timestamp(pbf_path)
+    snapshot = resolve_source_snapshot(pbf_path, osm_timestamp, source_snapshot) if emit_junctions else ""
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
@@ -477,6 +840,35 @@ def build_graph(
                 lat_e6 INTEGER NOT NULL, lon_e6 INTEGER NOT NULL, ele INTEGER, node_id INTEGER);
             """
         )
+        if emit_junctions:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.executescript(
+                """
+                CREATE TABLE junction_coverage (
+                    neighbor_region_id TEXT PRIMARY KEY NOT NULL,
+                    min_lon_e6 INTEGER NOT NULL,
+                    min_lat_e6 INTEGER NOT NULL,
+                    max_lon_e6 INTEGER NOT NULL,
+                    max_lat_e6 INTEGER NOT NULL,
+                    CHECK (min_lon_e6 >= -180000000 AND max_lon_e6 <= 180000000 AND min_lon_e6 < max_lon_e6),
+                    CHECK (min_lat_e6 >= -90000000 AND max_lat_e6 <= 90000000 AND min_lat_e6 < max_lat_e6)
+                ) WITHOUT ROWID;
+                CREATE TABLE shared_junctions (
+                    osm_node_id INTEGER PRIMARY KEY NOT NULL,
+                    node_id INTEGER NOT NULL,
+                    lat_e6 INTEGER NOT NULL,
+                    lon_e6 INTEGER NOT NULL,
+                    CHECK (osm_node_id > 0),
+                    CHECK (node_id > 0),
+                    CHECK (lat_e6 BETWEEN -90000000 AND 90000000),
+                    CHECK (lon_e6 BETWEEN -180000000 AND 180000000),
+                    FOREIGN KEY (node_id) REFERENCES nodes(id)
+                );
+                CREATE UNIQUE INDEX idx_shared_junctions_node_id
+                    ON shared_junctions (node_id);
+                """
+            )
+
         kept_node_coords = {}
         for old in used_nodes:
             row = node_rows[old - 1]
@@ -510,7 +902,7 @@ def build_graph(
         meta = {
             "schema_version": str(SCHEMA_VERSION),
             "region_id": region_id,
-            "osm_timestamp": read_osm_timestamp(pbf_path),
+            "osm_timestamp": osm_timestamp,
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "bbox": ",".join(str(v) for v in bounds),
             "cell_size_deg": str(CELL_SIZE_DEG),
@@ -518,16 +910,63 @@ def build_graph(
             "edge_count": str(counts["edges"]),
             "poi_count": str(counts["pois"]),
         }
+
+        if emit_junctions:
+            conn.executemany(
+                "INSERT INTO junction_coverage VALUES (?, ?, ?, ?, ?)",
+                [(nb_id, *nb_e6) for nb_id, nb_e6 in neighbors],
+            )
+            junction_rows: list[tuple[int, int, int, int]] = []
+            if neighbors:
+                for old in used_nodes:
+                    osm_id = old_to_osm[old - 1]
+                    row = node_rows[old - 1]
+                    lat_e6, lon_e6 = row[1], row[2]
+                    if osm_id in promoted_osm_ids or any(
+                        point_in_bounds_e6(lat_e6, lon_e6, zone) for zone in overlap_zones_e6
+                    ):
+                        if not (1 <= osm_id <= MAX_INT64):
+                            raise ValueError(f"OSM node ID out of signed 64-bit positive range: {osm_id}")
+                        junction_rows.append((osm_id, remap[old], lat_e6, lon_e6))
+            if len(junction_rows) > MAX_JUNCTION_ROWS:
+                raise ValueError(
+                    f"shared_junctions has {len(junction_rows)} rows, exceeding {MAX_JUNCTION_ROWS}"
+                )
+            junction_rows.sort(key=lambda item: item[0])
+            conn.executemany("INSERT INTO shared_junctions VALUES (?, ?, ?, ?)", junction_rows)
+
+            counts["junctions"] = len(junction_rows)
+            counts["junction_neighbors"] = len(neighbors)
+            meta.update(
+                {
+                    "junction_ext_version": str(JUNCTION_EXT_VERSION),
+                    "junction_source_snapshot": snapshot,
+                    "junction_coverage_fingerprint": compute_coverage_fingerprint(
+                        region_id, self_e6, buffer_e6, neighbors
+                    ),
+                    "junction_overlap_buffer_deg": f"{overlap_buffer_deg:g}",
+                    "junction_completeness": JUNCTION_COMPLETENESS_COMPLETE,
+                    "junction_count": str(len(junction_rows)),
+                }
+            )
+            for key, value in meta.items():
+                if len(str(value).encode("utf-8")) > MAX_META_VALUE_LENGTH:
+                    raise ValueError(f"Meta value for '{key}' exceeds {MAX_META_VALUE_LENGTH} UTF-8 bytes")
+
         conn.executemany("INSERT INTO meta VALUES (?, ?)", meta.items())
+        if emit_junctions:
+            validate_junction_extension(conn, region_id, self_e6, buffer_e6)
         conn.commit()
         conn.execute("VACUUM")
     finally:
         conn.close()
 
     size = output_path.stat().st_size
-    if size > MAX_GRAPH_BYTES:
-        raise RuntimeError(f"Graph is {size} bytes, above the {MAX_GRAPH_BYTES} byte limit")
-    print(f"Wrote {output_path} ({size / 1_000_000:.1f} MB): {counts}")
+    if size > max_graph_bytes:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Graph is {size} bytes, above the {max_graph_bytes} byte limit")
+    elapsed = time.perf_counter() - started
+    print(f"Wrote {output_path} ({size / 1_000_000:.2f} MB in {elapsed:.2f}s): {counts}")
     return counts
 
 
@@ -582,6 +1021,15 @@ if __name__ == "__main__":
     parser.add_argument("--places", type=Path, default=None, help="<region>-places.json used for POIs")
     parser.add_argument("--dem-cache", type=Path, default=Path("work/dem"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--emit-junctions",
+        action="store_true",
+        help="Emit opt-in extension v1 tables (junction_coverage, shared_junctions)",
+    )
+    parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
+    parser.add_argument("--source-snapshot", type=str, default=None)
+    parser.add_argument("--overlap-buffer-deg", type=float, default=JUNCTION_OVERLAP_BUFFER_DEG)
+    parser.add_argument("--max-graph-bytes", type=int, default=MAX_GRAPH_BYTES)
     args = parser.parse_args()
 
     dem = HgtDem(args.dem_cache)
@@ -592,4 +1040,9 @@ if __name__ == "__main__":
         output_path=args.output,
         elevation=dem.elevation,
         region_id=args.region_id,
+        emit_junctions=args.emit_junctions,
+        regions_file=args.regions_file,
+        source_snapshot=args.source_snapshot,
+        overlap_buffer_deg=args.overlap_buffer_deg,
+        max_graph_bytes=args.max_graph_bytes,
     )
