@@ -8,7 +8,7 @@ The GitHub Actions workflow [`.github/workflows/build-maps.yml`](.github/workflo
   - a dedicated `hiking_trails` vector layer (CAI/SAC grades `T`, `E`, `EE`, `EEA` and trail `ref` numbers),
   - a `contour` vector layer ([`tools/mapgen/build_contours.py`](tools/mapgen/build_contours.py), 25 m minor / 100 m index elevation contours from SRTM),
 - an offline `<region>-places.json` search index,
-- a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles), and
+- a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles), with an optional versioned cross-region junction extension specified in [`docs/CROSS_REGION_JUNCTIONS_SPEC.md`](docs/CROSS_REGION_JUNCTIONS_SPEC.md) (backward-compatible with schema v1), and
 - an optional `<region>-terrain.pmtiles` Terrarium `raster-dem` package (standard `z8..z12`, with native `z13` tiles in configured mountain sectors wherever complete coverage exists, [`tools/mapgen/build_terrain.py`](tools/mapgen/build_terrain.py)).
 
 Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) computes SHA-256 checksums, writes `catalog.json` (including `macroArea` and `bounds`), and publishes all assets to the [`maps-latest`](https://github.com/g7proj/crinale-maps/releases/tag/maps-latest) GitHub Release.
