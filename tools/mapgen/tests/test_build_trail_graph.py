@@ -156,13 +156,99 @@ def test_prune_far_roads_keeps_roads_near_trails_only() -> None:
     edges = [
         (trail, 1, 2, [], 100.0),
         (near, 2, 3, [], 1000.0),
-        (far, 3, 4, [], 3000.0),
-        (far, 4, 5, [], 3000.0),
-        (far, 5, 6, [], 3000.0),
+        (far, 3, 4, [], 1500.0),
+        (far, 4, 5, [], 1500.0),
     ]
     kept = btg.prune_far_roads(edges)
-    assert edges[0] in kept and edges[1] in kept and edges[2] in kept  # 3 reached at 1000 m, 4 at 4000 m
-    assert edges[4] not in kept
+    # Node 2 is at 0 m and node 3 is at 1000 m (<= 2000 m), so edge 3->4 is kept;
+    # node 4 is at 2500 m (> 2000 m) and node 5 is at 4000 m, so edge 4->5 is dropped.
+    assert btg.MAX_ROAD_DISTANCE_FROM_TRAIL_M == 2000.0
+    assert edges[0] in kept and edges[1] in kept and edges[2] in kept
+    assert edges[3] not in kept
+
+
+def test_non_hiking_footways_excluded_unless_tagged_or_in_relation() -> None:
+    assert not btg.is_walkable({"highway": "footway", "footway": "sidewalk"})
+    assert not btg.is_walkable({"highway": "footway", "footway": "crossing"})
+    assert not btg.is_walkable({"highway": "footway", "footway": "access_aisle"})
+    assert btg.is_walkable({"highway": "footway"})
+    assert btg.is_walkable({"highway": "footway", "footway": "crossing"}, in_hiking_relation=True)
+    assert btg.is_walkable({"highway": "footway", "footway": "crossing", "sac_scale": "hiking"})
+    assert btg.is_walkable({"highway": "footway", "footway": "sidewalk", "cai_scale": "T"})
+
+
+def test_paved_urban_paths_do_not_seed_far_roads(tmp_path: Path) -> None:
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <!-- Real trail near (46.000, 13.000) with a nearby paved path -->
+  <node id="1" lat="46.000" lon="13.000"/>
+  <node id="2" lat="46.000" lon="13.004"/>
+  <node id="3" lat="46.003" lon="13.004"/>
+  <node id="4" lat="46.003" lon="13.008"/>
+  <!-- Isolated urban paved path + residential road > 2 km away -->
+  <node id="11" lat="46.040" lon="13.000"/>
+  <node id="12" lat="46.040" lon="13.004"/>
+  <node id="13" lat="46.043" lon="13.004"/>
+  <!-- Paved path in a hiking relation > 2 km away stays a seed -->
+  <node id="21" lat="46.070" lon="13.000"/>
+  <node id="22" lat="46.070" lon="13.004"/>
+  <node id="23" lat="46.073" lon="13.004"/>
+  <!-- Mixed surface (asphalt;gravel) path > 2 km away stays a seed -->
+  <node id="31" lat="46.090" lon="13.000"/>
+  <node id="32" lat="46.090" lon="13.004"/>
+  <node id="33" lat="46.093" lon="13.004"/>
+  <way id="1">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="name" v="Real Trail"/>
+  </way>
+  <way id="2">
+    <nd ref="2"/><nd ref="3"/><nd ref="4"/>
+    <tag k="highway" v="path"/><tag k="surface" v="asphalt"/><tag k="name" v="Near Paved Path"/>
+  </way>
+  <way id="11">
+    <nd ref="11"/><nd ref="12"/>
+    <tag k="highway" v="path"/><tag k="surface" v="asphalt"/><tag k="name" v="Urban Park Path"/>
+  </way>
+  <way id="12">
+    <nd ref="12"/><nd ref="13"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Urban Street"/>
+  </way>
+  <way id="21">
+    <nd ref="21"/><nd ref="22"/>
+    <tag k="highway" v="path"/><tag k="surface" v="asphalt"/><tag k="name" v="Relation Paved Path"/>
+  </way>
+  <way id="22">
+    <nd ref="22"/><nd ref="23"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Relation Connector"/>
+  </way>
+  <way id="31">
+    <nd ref="31"/><nd ref="32"/>
+    <tag k="highway" v="path"/><tag k="surface" v="asphalt;gravel"/><tag k="name" v="Mixed Surface Path"/>
+  </way>
+  <way id="32">
+    <nd ref="32"/><nd ref="33"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Mixed Connector"/>
+  </way>
+  <relation id="900">
+    <member type="way" ref="21" role=""/>
+    <tag k="type" v="route"/><tag k="route" v="hiking"/><tag k="ref" v="H1"/>
+  </relation>
+</osm>
+"""
+    pbf = tmp_path / "urban.osm"
+    pbf.write_text(xml, encoding="utf-8")
+    out = tmp_path / "urban.sqlite"
+    btg.build_graph(pbf, (12.9, 45.95, 13.1, 46.15), None, out, slope_elevation, "urban-test")
+    with sqlite3.connect(out) as conn:
+        names = {row[0] for row in conn.execute("SELECT name FROM edges")}
+    assert "Real Trail" in names
+    assert "Near Paved Path" in names
+    assert "Urban Park Path" not in names
+    assert "Urban Street" not in names
+    assert "Relation Paved Path" in names
+    assert "Relation Connector" in names
+    assert "Mixed Surface Path" in names
+    assert "Mixed Connector" in names
 
 
 # ---------------------------------------------------------------------------

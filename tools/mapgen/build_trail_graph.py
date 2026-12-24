@@ -72,7 +72,7 @@ MIN_COMPONENT_LENGTH_M = 200.0
 POI_SNAP_RADIUS_M = 150.0
 ELEVATION_SMOOTHING_M = 3.0
 SIMPLIFY_TOLERANCE_M = 3.0
-MAX_ROAD_DISTANCE_FROM_TRAIL_M = 5000.0
+MAX_ROAD_DISTANCE_FROM_TRAIL_M = 2000.0
 MAX_GRAPH_BYTES = 60 * 1024 * 1024
 EARTH_RADIUS_M = 6371008.8
 
@@ -82,6 +82,18 @@ ROAD_HIGHWAYS = {"living_street", "residential", "unclassified", "tertiary"}
 WALKABLE_HIGHWAYS = PATH_HIGHWAYS | TRACK_HIGHWAYS | ROAD_HIGHWAYS
 BLOCKED_ACCESS = {"private", "no"}
 ALLOWED_FOOT = {"yes", "designated", "permissive"}
+NON_HIKING_FOOTWAYS = {"sidewalk", "crossing", "traffic_island", "island", "access_aisle"}
+PAVED_SURFACES = {
+    "asphalt",
+    "paved",
+    "concrete",
+    "concrete:plates",
+    "concrete:lanes",
+    "paving_stones",
+    "sett",
+    "cobblestone",
+    "metal",
+}
 
 Bounds = tuple[float, float, float, float]
 BoundsE6 = tuple[int, int, int, int]
@@ -463,7 +475,12 @@ def surface_for(highway: str) -> str:
     return "road"
 
 
-def is_walkable(tags) -> bool:
+def _is_paved_surface(surface_tag: str) -> bool:
+    tokens = {tok.strip() for tok in surface_tag.lower().split(";") if tok.strip()}
+    return bool(tokens) and tokens.issubset(PAVED_SURFACES)
+
+
+def is_walkable(tags, *, in_hiking_relation: bool = False) -> bool:
     highway = tags.get("highway", "").strip()
     if highway not in WALKABLE_HIGHWAYS:
         return False
@@ -474,6 +491,14 @@ def is_walkable(tags) -> bool:
         return False
     access = tags.get("access", "").strip()
     if access in BLOCKED_ACCESS and foot not in ALLOWED_FOOT:
+        return False
+    if (
+        highway == "footway"
+        and not in_hiking_relation
+        and not tags.get("sac_scale", "").strip()
+        and not tags.get("cai_scale", "").strip()
+        and tags.get("footway", "").strip() in NON_HIKING_FOOTWAYS
+    ):
         return False
     return True
 
@@ -488,7 +513,8 @@ class WayCollector(osmium.SimpleHandler):
         self.ways: list[dict] = []
 
     def way(self, w) -> None:
-        if not is_walkable(w.tags):
+        rel_info = self.rel_by_way.get(w.id)
+        if not is_walkable(w.tags, in_hiking_relation=rel_info is not None):
             return
         node_ids: list[int] = []
         coords: list[tuple[float, float]] = []
@@ -506,7 +532,6 @@ class WayCollector(osmium.SimpleHandler):
             return
 
         highway = w.tags.get("highway", "").strip()
-        rel_info = self.rel_by_way.get(w.id)
         grade = normalize_cai_grade(
             cai_scale=w.tags.get("cai_scale", "").strip(),
             sac_scale=w.tags.get("sac_scale", "").strip(),
@@ -518,6 +543,12 @@ class WayCollector(osmium.SimpleHandler):
         name = pick_name(w.tags) or (rel_info["name"] if rel_info else "")
         if not grade and rel_info is not None and ref:
             grade = "UNKNOWN"
+        is_paved_urban_path = (
+            highway == "path"
+            and not grade
+            and rel_info is None
+            and _is_paved_surface(w.tags.get("surface", ""))
+        )
         self.ways.append(
             {
                 "node_ids": node_ids,
@@ -526,7 +557,7 @@ class WayCollector(osmium.SimpleHandler):
                 "surface": surface_for(highway),
                 "ref": ref,
                 "name": name,
-                "is_trail": bool(grade) or highway in {"path", "via_ferrata"},
+                "is_trail": bool(grade) or highway == "via_ferrata" or (highway == "path" and not is_paved_urban_path),
             }
         )
 
@@ -964,7 +995,7 @@ def build_graph(
     size = output_path.stat().st_size
     if size > max_graph_bytes:
         output_path.unlink(missing_ok=True)
-        raise RuntimeError(f"Graph is {size} bytes, above the {max_graph_bytes} byte limit")
+        raise RuntimeError(f"Graph is {size} bytes, above the {max_graph_bytes} byte limit ({counts})")
     elapsed = time.perf_counter() - started
     print(f"Wrote {output_path} ({size / 1_000_000:.2f} MB in {elapsed:.2f}s): {counts}")
     return counts

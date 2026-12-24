@@ -29,7 +29,20 @@ GEOFABRIK_CONTINENTS = frozenset({
     "north-america",
     "south-america",
 })
+NORTHEAST_REGIONS = (
+    "alpi-giulie-carniche",
+    "dolomiti",
+    "alto-adige-nord",
+    "ortles-brenta-garda",
+    "prealpi-venete",
+    "carso-pianura-friulana",
+    "pianura-veneta-colli",
+)
 NEW_MOUNTAIN_REGIONS = ("mount-rainier", "chamonix-mont-blanc")
+REGION_GROUPS: dict[str, tuple[str, ...]] = {
+    "northeast": NORTHEAST_REGIONS,
+    "new-mountain-regions": NEW_MOUNTAIN_REGIONS,
+}
 REGION_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 SOURCE_RE = re.compile(r"^(?:osmfr|geofabrik):[a-z0-9/_-]+$")
 
@@ -116,7 +129,7 @@ def select_regions(regions: list[dict[str, Any]], requested: str, scheduled: boo
     all_ids = [region["id"] for region in regions]
     if scheduled or requested == "all":
         return all_ids, True
-    selected = list(NEW_MOUNTAIN_REGIONS) if requested == "new-mountain-regions" else [requested]
+    selected = list(REGION_GROUPS[requested]) if requested in REGION_GROUPS else [requested]
     if not set(selected).issubset(all_ids):
         raise ValueError(f"Unknown region selection: {requested!r}")
     return selected, False

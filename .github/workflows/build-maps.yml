@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - all
+          - northeast
           - new-mountain-regions
           - alpi-giulie-carniche
           - dolomiti

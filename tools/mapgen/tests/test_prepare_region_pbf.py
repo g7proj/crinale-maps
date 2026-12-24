@@ -112,6 +112,34 @@ def test_new_mountain_regions_remain_partial_publication() -> None:
     assert prp.select_regions(regions, "new-mountain-regions", scheduled=True) == (all_ids, True)
 
 
+def test_northeast_group_is_partial_and_closed_overlap_cluster() -> None:
+    import build_trail_graph as btg
+
+    regions = prp.load_regions()
+    selected, full_build = prp.select_regions(regions, "northeast")
+    expected = [
+        "alpi-giulie-carniche",
+        "dolomiti",
+        "alto-adige-nord",
+        "ortles-brenta-garda",
+        "prealpi-venete",
+        "carso-pianura-friulana",
+        "pianura-veneta-colli",
+    ]
+    assert selected == expected
+    assert not full_build
+
+    all_ids = [region["id"] for region in regions]
+    assert prp.select_regions(regions, "northeast", scheduled=True) == (all_ids, True)
+
+    all_bounds = btg.load_region_bounds(prp.DEFAULT_REGIONS_FILE)
+    by_id = dict(all_bounds)
+    selected_set = set(selected)
+    for region_id in selected:
+        neighbors = {nb_id for nb_id, _ in btg.derive_overlap_neighbors(region_id, by_id[region_id], all_bounds)}
+        assert neighbors.issubset(selected_set), f"{region_id} overlaps outside northeast: {neighbors - selected_set}"
+
+
 def test_new_mountain_regions_use_native_dem_and_cross_border_extracts() -> None:
     rainier = prp.get_region(prp.DEFAULT_REGIONS_FILE, "mount-rainier")
     chamonix = prp.get_region(prp.DEFAULT_REGIONS_FILE, "chamonix-mont-blanc")

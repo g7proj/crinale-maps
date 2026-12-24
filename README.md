@@ -8,7 +8,7 @@ The GitHub Actions workflow [`.github/workflows/build-maps.yml`](.github/workflo
   - a dedicated `hiking_trails` vector layer (CAI/SAC grades `T`, `E`, `EE`, `EEA` and trail `ref` numbers),
   - a `contour` vector layer ([`tools/mapgen/build_contours.py`](tools/mapgen/build_contours.py), 25 m minor / 100 m index elevation contours from SRTM),
 - an offline `<region>-places.json` search index,
-- a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles), with an optional versioned cross-region junction extension specified in [`docs/CROSS_REGION_JUNCTIONS_SPEC.md`](docs/CROSS_REGION_JUNCTIONS_SPEC.md) (backward-compatible with schema v1), and
+- a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles; excludes non-hiking urban sidewalks/crossings and prunes roads beyond 2 km from hiking trails), with an optional versioned cross-region junction extension specified in [`docs/CROSS_REGION_JUNCTIONS_SPEC.md`](docs/CROSS_REGION_JUNCTIONS_SPEC.md) (backward-compatible with schema v1), and
 - an optional `<region>-terrain.pmtiles` Terrarium `raster-dem` package (standard `z8..z12`, with native `z13` tiles in configured mountain sectors wherever complete coverage exists, [`tools/mapgen/build_terrain.py`](tools/mapgen/build_terrain.py)).
 
 Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) emits content-addressed graph URLs (`<region>-graph-<sha256>.sqlite`) with matching sizes and SHA-256 checksums, while [`tools/mapgen/graph_release.py`](tools/mapgen/graph_release.py) verifies graph integrity, cross-region shared junctions (against pinned adjacent artifacts on partial builds), two-phase pre-switch uploads, rollback-safe asset retention, and `catalog.json` publication to the [`maps-latest`](https://github.com/g7proj/crinale-maps/releases/tag/maps-latest) GitHub Release.
@@ -34,7 +34,7 @@ Manual `workflow_dispatch` inputs on `build-maps.yml` include `emit_junctions` (
 #### Nord America
 - `mount-rainier` — **Mount Rainier** (Mount Rainier National Park, Paradise, Sunrise, adjacent Cascades)
 
-The `new-mountain-regions` workflow input builds both complete new regions together and preserves the existing catalog entries. Individual regions can also be selected.
+The `northeast` workflow input builds the seven overlapping Northeast Italy/cross-border sectors together as a closed partial-build cluster, and `new-mountain-regions` builds both complete new regions together while preserving the existing catalog entries. Individual regions can also be selected.
 
 ### Native terrain resolution
 
