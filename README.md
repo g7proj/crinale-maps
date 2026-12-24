@@ -11,7 +11,9 @@ The GitHub Actions workflow [`.github/workflows/build-maps.yml`](.github/workflo
 - a routable `<region>-graph.sqlite` trail graph ([`tools/mapgen/build_trail_graph.py`](tools/mapgen/build_trail_graph.py), schema documented in the script header; elevations from SRTM/AWS Terrain Tiles), with an optional versioned cross-region junction extension specified in [`docs/CROSS_REGION_JUNCTIONS_SPEC.md`](docs/CROSS_REGION_JUNCTIONS_SPEC.md) (backward-compatible with schema v1), and
 - an optional `<region>-terrain.pmtiles` Terrarium `raster-dem` package (standard `z8..z12`, with native `z13` tiles in configured mountain sectors wherever complete coverage exists, [`tools/mapgen/build_terrain.py`](tools/mapgen/build_terrain.py)).
 
-Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) computes SHA-256 checksums, writes `catalog.json` (including `macroArea` and `bounds`), and publishes all assets to the [`maps-latest`](https://github.com/g7proj/crinale-maps/releases/tag/maps-latest) GitHub Release.
+Finally, [`tools/mapgen/generate_catalog.py`](tools/mapgen/generate_catalog.py) emits content-addressed graph URLs (`<region>-graph-<sha256>.sqlite`) with matching sizes and SHA-256 checksums, while [`tools/mapgen/graph_release.py`](tools/mapgen/graph_release.py) verifies graph integrity, cross-region shared junctions (against pinned adjacent artifacts on partial builds), two-phase pre-switch uploads, rollback-safe asset retention, and `catalog.json` publication to the [`maps-latest`](https://github.com/g7proj/crinale-maps/releases/tag/maps-latest) GitHub Release.
+
+Manual `workflow_dispatch` inputs on `build-maps.yml` include `emit_junctions` (default `false`; kept opt-in until P2-06 device validation passes) and `dry_run` (default `false`; stages `candidate-manifest.json`, `verification-report.json`, and `dry-run-summary.json` without modifying `maps-latest`). Scheduled builds always keep `emit_junctions=false` and `dry_run=false`.
 
 ### Included Sectors
 

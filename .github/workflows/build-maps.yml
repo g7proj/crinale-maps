@@ -25,6 +25,16 @@ on:
         required: false
         default: ''
         type: string
+      emit_junctions:
+        description: Emit versioned cross-region junction extension v1 (opt-in until P2-06 passes)
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: Stage and verify release artifacts without modifying maps-latest
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: '0 3 1 * *'
 
@@ -47,6 +57,8 @@ jobs:
       has_geofabrik: ${{ steps.select.outputs.has_geofabrik }}
       is_full_build: ${{ steps.select.outputs.is_full_build }}
       republish_run_id: ${{ steps.select.outputs.republish_run_id }}
+      emit_junctions: ${{ steps.select.outputs.emit_junctions }}
+      dry_run: ${{ steps.select.outputs.dry_run }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,6 +74,8 @@ jobs:
         env:
           INPUT_REGION: ${{ inputs.region || 'all' }}
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || '' }}
+          INPUT_EMIT_JUNCTIONS: ${{ inputs.emit_junctions || false }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 - <<'PY'
@@ -72,6 +86,9 @@ jobs:
 
           regions = json.loads(Path("tools/mapgen/regions.json").read_text(encoding="utf-8"))
           by_id = {r["id"]: r for r in regions}
+          is_dispatch = os.environ["EVENT_NAME"] == "workflow_dispatch"
+          emit_junctions = is_dispatch and os.environ["INPUT_EMIT_JUNCTIONS"].lower() == "true"
+          dry_run = is_dispatch and os.environ["INPUT_DRY_RUN"].lower() == "true"
           selected, is_full = select_regions(
               regions, os.environ["INPUT_REGION"], scheduled=os.environ["EVENT_NAME"] == "schedule"
           )
@@ -99,6 +116,8 @@ jobs:
               fh.write(f"has_geofabrik={'true' if geofabrik_sources else 'false'}\n")
               fh.write(f"is_full_build={'true' if is_full else 'false'}\n")
               fh.write(f"republish_run_id={republish_id}\n")
+              fh.write(f"emit_junctions={'true' if emit_junctions else 'false'}\n")
+              fh.write(f"dry_run={'true' if dry_run else 'false'}\n")
           PY
 
   clip-osmfr:
@@ -225,6 +244,8 @@ jobs:
       - name: Build ${{ matrix.region }} offline map package
         env:
           REGION: ${{ matrix.region }}
+          EMIT_JUNCTIONS: ${{ needs.prepare-matrix.outputs.emit_junctions }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           BOUNDS=$(python3 -c '
           import json, os
@@ -256,12 +277,22 @@ jobs:
             --hiking-out work/hiking_trails.geojson \
             --places-out "dist-maps/${REGION}-places.json"
 
+          GRAPH_OPTIONS=()
+          if [[ "${EMIT_JUNCTIONS}" == "true" ]]; then
+            GRAPH_OPTIONS+=(
+              --emit-junctions
+              --regions-file tools/mapgen/regions.json
+              --source-snapshot "ci-run:${RUN_ID}"
+            )
+          fi
+
           python3 tools/mapgen/build_trail_graph.py \
             --pbf "sources/${REGION}.osm.pbf" \
             --bounds="${BOUNDS}" \
             --region-id "${REGION}" \
             --places "dist-maps/${REGION}-places.json" \
             --dem-cache dem-cache \
+            "${GRAPH_OPTIONS[@]}" \
             --output "dist-maps/${REGION}-graph.sqlite"
 
           python3 tools/mapgen/build_contours.py \
@@ -363,110 +394,123 @@ jobs:
           run-id: ${{ needs.prepare-matrix.outputs.republish_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Fetch existing catalog for partial build
+      - name: Install release verification dependencies
+        run: python3 -m pip install --break-system-packages osmium
+
+      - name: Snapshot existing catalog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
+        run: |
+          if [ "${IS_FULL_BUILD}" != "true" ]; then
+            gh release download maps-latest -p catalog.json -O existing-catalog.json
+          else
+            gh release download maps-latest -p catalog.json -O existing-catalog.json || rm -f existing-catalog.json
+          fi
+
+      - name: Fetch pinned adjacent neighbor graphs for partial build
         if: needs.prepare-matrix.outputs.is_full_build != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGIONS: ${{ needs.prepare-matrix.outputs.regions }}
         run: |
-          gh release download maps-latest -p catalog.json -O existing-catalog.json
+          python3 tools/mapgen/graph_release.py fetch-pinned-neighbors \
+            --regions-file tools/mapgen/regions.json \
+            --regions-json "${REGIONS}" \
+            --existing-catalog existing-catalog.json \
+            --out-dir pinned-neighbors \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            --repo "${{ github.repository }}" \
+            --tag maps-latest
 
-      - name: Generate catalog.json with SHA-256 checksums
+      - name: Verify graphs, generate catalog.json, and stage publication bundle
         env:
           REGIONS: ${{ needs.prepare-matrix.outputs.regions }}
           IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
+          EMIT_JUNCTIONS: ${{ needs.prepare-matrix.outputs.emit_junctions }}
         run: |
-          EXISTING_ARG=""
-          if [ -s existing-catalog.json ]; then
-            EXISTING_ARG="--existing-catalog existing-catalog.json"
+          MODE_ARGS=(--partial-build --pinned-dir pinned-neighbors)
+          if [ "${IS_FULL_BUILD}" = "true" ]; then
+            MODE_ARGS=(--full-build)
           fi
-          python3 tools/mapgen/generate_catalog.py \
+          EXISTING_ARGS=()
+          if [ -s existing-catalog.json ]; then
+            EXISTING_ARGS=(--existing-catalog existing-catalog.json)
+          fi
+          INDEX_ARG=(--expect-plain)
+          if [ "${EMIT_JUNCTIONS}" = "true" ]; then
+            INDEX_ARG=(--expect-indexed)
+          fi
+          python3 tools/mapgen/graph_release.py stage \
             --dist-dir dist-maps \
+            --publication-dir publication \
             --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
             --regions-file tools/mapgen/regions.json \
-            ${EXISTING_ARG} \
-            --output dist-maps/catalog.json
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          dist = Path("dist-maps")
-          selected = set(json.loads(os.environ["REGIONS"]))
-          expected = {region + suffix for region in selected for suffix in (".pmtiles", "-terrain.pmtiles", "-places.json", "-graph.sqlite")}
-          unexpected = {path.name for path in dist.iterdir() if path.is_file()} - expected - {"catalog.json"}
-          if unexpected:
-              raise SystemExit(f"Unexpected regional artifacts: {unexpected}")
-          for region in selected:
-              for suffix in (".pmtiles", "-terrain.pmtiles", "-places.json", "-graph.sqlite"):
-                  path = dist / (region + suffix)
-                  if not path.is_file() or path.stat().st_size == 0:
-                      raise SystemExit(f"Missing required regional artifact: {path}")
-              if (dist / (region + "-places.json")).stat().st_size > 10 * 1024 * 1024:
-                  raise SystemExit(f"Offline place index exceeds the application limit for {region}")
-          output = dist / "catalog.json"
-          entries = json.loads(output.read_text())
-          if os.environ["IS_FULL_BUILD"] != "true":
-              existing = {entry["id"]: entry for entry in json.loads(Path("existing-catalog.json").read_text())}
-              if not set(existing).issubset({entry["id"] for entry in entries}):
-                  raise SystemExit("Partial publication would remove existing regions")
-              entries = [existing.get(entry["id"], entry) if entry["id"] not in selected else entry for entry in entries]
-              output.write_text(json.dumps(entries, indent=2) + "\n")
-          PY
-          cat dist-maps/catalog.json
+            --regions-json "${REGIONS}" \
+            "${MODE_ARGS[@]}" \
+            "${EXISTING_ARGS[@]}" \
+            "${INDEX_ARG[@]}" \
+            --artifact-mode full
+          cat publication/catalog.json
+
+      - name: Upload candidate manifest and verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: graph-release-report
+          path: |
+            publication/candidate-manifest.json
+            publication/verification-report.json
+            publication/catalog.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run release dry-run verification
+        if: needs.prepare-matrix.outputs.dry_run == 'true'
+        env:
+          IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
+        run: |
+          MODE_ARGS=(--partial-build)
+          if [ "${IS_FULL_BUILD}" = "true" ]; then
+            MODE_ARGS=(--full-build)
+          fi
+          EXISTING_ARGS=()
+          if [ -s existing-catalog.json ]; then
+            EXISTING_ARGS=(--existing-catalog existing-catalog.json)
+          fi
+          python3 tools/mapgen/graph_release.py dry-run \
+            --publication-dir publication \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            "${MODE_ARGS[@]}" \
+            "${EXISTING_ARGS[@]}"
+
+      - name: Upload dry-run staged publication bundle
+        if: needs.prepare-matrix.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-publication
+          path: publication
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Publish maps-latest GitHub Release
+        if: needs.prepare-matrix.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_FULL_BUILD: ${{ needs.prepare-matrix.outputs.is_full_build }}
         run: |
-          if gh release view maps-latest >/dev/null 2>&1; then
-            map_assets=()
-            for f in dist-maps/*; do
-              if [ "$(basename "$f")" != "catalog.json" ]; then
-                map_assets+=("$f")
-              fi
-            done
-            if [ ${#map_assets[@]} -gt 0 ]; then
-              gh release upload maps-latest "${map_assets[@]}" --clobber
-            fi
-            if ! gh release upload maps-latest dist-maps/catalog.json --clobber; then
-              if [ -s existing-catalog.json ]; then
-                mkdir -p rollback
-                cp existing-catalog.json rollback/catalog.json
-                gh release upload maps-latest rollback/catalog.json --clobber
-              fi
-              exit 1
-            fi
-          else
-            gh release create maps-latest dist-maps/* \
-              --title "Crinale Offline Maps (Latest)" \
-              --notes "Automated OpenStreetMap PMTiles packages with CAI/SAC hiking trails, contours, trail graph, terrain DEM, and offline places index."
-          fi
-
+          MODE_ARGS=(--partial-build)
           if [ "${IS_FULL_BUILD}" = "true" ]; then
-            python3 - <<'PY'
-          import json
-          import subprocess
-          from pathlib import Path
-          from urllib.parse import urlparse
-
-          catalog = json.loads(Path("dist-maps/catalog.json").read_text(encoding="utf-8"))
-          keep = {"catalog.json"}
-          for entry in catalog:
-              for key in ("downloadUrl", "placesUrl", "graphUrl", "terrainUrl"):
-                  url = entry.get(key)
-                  if url:
-                      keep.add(Path(urlparse(url).path).name)
-
-          raw = subprocess.check_output(
-              ["gh", "release", "view", "maps-latest", "--json", "assets"],
-              text=True,
-          )
-          assets = [a["name"] for a in json.loads(raw).get("assets", [])]
-          for asset in assets:
-              if asset not in keep:
-                  print(f"Pruning obsolete asset: {asset}")
-                  subprocess.run(
-                      ["gh", "release", "delete-asset", "maps-latest", asset, "--yes"],
-                      check=True,
-                  )
-          PY
+            MODE_ARGS=(--full-build)
           fi
+          PREV_ARGS=()
+          if [ -s existing-catalog.json ]; then
+            PREV_ARGS=(--previous-catalog existing-catalog.json)
+          fi
+          python3 tools/mapgen/graph_release.py publish-github \
+            --publication-dir publication \
+            --repo "${{ github.repository }}" \
+            --tag maps-latest \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/maps-latest" \
+            "${MODE_ARGS[@]}" \
+            "${PREV_ARGS[@]}"

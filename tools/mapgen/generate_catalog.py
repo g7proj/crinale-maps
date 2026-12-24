@@ -5,12 +5,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 DEFAULT_REGIONS_FILE = Path(__file__).resolve().parent / "regions.json"
 GRAPH_SCHEMA_VERSION = 1
 TERRAIN_SCHEMA_VERSION = 1
+MAX_GRAPH_BYTES = 60 * 1024 * 1024
+REGION_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+GRAPH_ASSET_RE = re.compile(r"^(?P<region>[a-z0-9_-]+)-graph(?:-(?P<sha>[0-9a-f]{64}))?\.sqlite$")
+TERRAIN_ASSET_RE = re.compile(r"^(?P<region>[a-z0-9_-]+)-terrain(?:-(?P<sha>[0-9a-f]{64}))?\.pmtiles$")
+CATALOG_ASSET_KEYS = ("downloadUrl", "placesUrl", "graphUrl", "terrainUrl")
 
 
 def terrain_max_zoom(file_path: Path) -> int:
@@ -49,6 +57,57 @@ def _find_base_map_file(dist_dir: Path, region_id: str, expected_format: str) ->
     return None
 
 
+def content_addressed_graph_name(region_id: str, sha256: str) -> str:
+    """Return the immutable content-addressed filename for a trail graph package."""
+    if not REGION_ID_RE.match(region_id):
+        raise ValueError(f"Invalid region id: {region_id!r}")
+    if not SHA256_RE.match(sha256):
+        raise ValueError(f"Invalid SHA-256 digest: {sha256!r}")
+    return f"{region_id}-graph-{sha256}.sqlite"
+
+
+def extract_asset_name(url: str, expected_base_url: str | None = None) -> str:
+    """Validate an asset URL and return its safe basename."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"Invalid empty asset URL: {url!r}")
+    if expected_base_url is not None:
+        prefix = expected_base_url.rstrip("/") + "/"
+        if not url.startswith(prefix):
+            raise ValueError(f"Asset URL {url!r} does not start with expected base URL {prefix!r}")
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Expected HTTPS asset URL, got {url!r}")
+    name = parsed.path.rsplit("/", 1)[-1]
+    if not name or name in {".", ".."} or ".." in name or "/" in name or "\\" in name:
+        raise ValueError(f"Unsafe asset filename derived from URL: {url!r}")
+    return name
+
+
+def find_graph_file(dist_dir: Path, region_id: str) -> Path | None:
+    """Locate exactly one legacy or content-addressed graph artifact for ``region_id``."""
+    matches: list[tuple[Path, str | None]] = []
+    if dist_dir.is_dir():
+        for candidate in sorted(dist_dir.iterdir()):
+            if not candidate.is_file():
+                continue
+            match = GRAPH_ASSET_RE.match(candidate.name)
+            if match and match.group("region") == region_id:
+                matches.append((candidate, match.group("sha")))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        names = [path.name for path, _ in matches]
+        raise ValueError(f"Multiple graph artifacts found for {region_id}: {names}")
+    graph_path, expected_sha = matches[0]
+    if expected_sha is not None:
+        actual_sha = compute_sha256(graph_path)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Graph filename digest mismatch for {graph_path.name}: expected {expected_sha}, got {actual_sha}"
+            )
+    return graph_path
+
+
 def _terrain_fields(terrain_file: Path, base_url: str) -> dict[str, Any]:
     return {
         "terrainUrl": f"{base_url}/{terrain_file.name}",
@@ -59,11 +118,68 @@ def _terrain_fields(terrain_file: Path, base_url: str) -> dict[str, Any]:
     }
 
 
+def _graph_fields(
+    graph_file: Path,
+    region_id: str,
+    base_url: str,
+    *,
+    content_addressed: bool = True,
+) -> dict[str, Any]:
+    size_bytes = graph_file.stat().st_size
+    if size_bytes <= 0 or size_bytes > MAX_GRAPH_BYTES:
+        raise ValueError(f"Graph artifact for {region_id} has invalid size {size_bytes} bytes (max {MAX_GRAPH_BYTES})")
+    sha256 = compute_sha256(graph_file)
+    asset_name = content_addressed_graph_name(region_id, sha256) if content_addressed else f"{region_id}-graph.sqlite"
+    return {
+        "graphUrl": f"{base_url}/{asset_name}",
+        "graphSha256": sha256,
+        "graphSizeBytes": size_bytes,
+        "graphSchemaVersion": GRAPH_SCHEMA_VERSION,
+    }
+
+
+def compute_obsolete_assets(
+    release_assets: list[str],
+    new_catalog: list[dict[str, Any]],
+    previous_catalog: list[dict[str, Any]] | None = None,
+    *,
+    retain_previous_graphs: bool = True,
+    retain_previous_terrains: bool = True,
+) -> list[str]:
+    """Return sorted release assets safe to prune after switching to ``new_catalog``.
+
+    Always retains ``catalog.json``, ``catalog-previous.json``, every asset referenced by
+    ``new_catalog``, and (by default) previous graph and terrain assets so rollback remains usable.
+    """
+    if not new_catalog:
+        raise ValueError("Cannot compute obsolete assets for an empty catalog")
+    keep = {"catalog.json", "catalog-previous.json"}
+    for entry in new_catalog:
+        for key in CATALOG_ASSET_KEYS:
+            url = entry.get(key)
+            if url:
+                keep.add(extract_asset_name(url))
+    if previous_catalog:
+        retained_keys: list[str] = []
+        if retain_previous_graphs:
+            retained_keys.append("graphUrl")
+        if retain_previous_terrains:
+            retained_keys.append("terrainUrl")
+        for entry in previous_catalog:
+            for key in retained_keys:
+                url = entry.get(key)
+                if url:
+                    keep.add(extract_asset_name(url))
+    return sorted(asset for asset in set(release_assets) if asset not in keep)
+
+
 def _build_entry_from_dist(
     dist_dir: Path,
     base_url: str,
     meta: dict[str, Any],
     file_path: Path,
+    *,
+    content_addressed_graphs: bool = True,
 ) -> dict[str, Any]:
     region_id = meta["id"]
     entry: dict[str, Any] = {
@@ -82,12 +198,9 @@ def _build_entry_from_dist(
     places_file = dist_dir / f"{region_id}-places.json"
     if places_file.is_file():
         entry["placesUrl"] = f"{base_url}/{places_file.name}"
-    graph_file = dist_dir / f"{region_id}-graph.sqlite"
-    if graph_file.is_file():
-        entry["graphUrl"] = f"{base_url}/{graph_file.name}"
-        entry["graphSha256"] = compute_sha256(graph_file)
-        entry["graphSizeBytes"] = graph_file.stat().st_size
-        entry["graphSchemaVersion"] = GRAPH_SCHEMA_VERSION
+    graph_file = find_graph_file(dist_dir, region_id)
+    if graph_file is not None:
+        entry.update(_graph_fields(graph_file, region_id, base_url, content_addressed=content_addressed_graphs))
     terrain_file = dist_dir / f"{region_id}-terrain.pmtiles"
     if terrain_file.is_file():
         entry.update(_terrain_fields(terrain_file, base_url))
@@ -124,8 +237,11 @@ def build_catalog(
     base_download_url: str,
     regions_file: Path = DEFAULT_REGIONS_FILE,
     existing_catalog: Path | None = None,
+    *,
+    content_addressed_graphs: bool = True,
+    preserve_untouched: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build the ordered catalog, merging standalone terrain into published entries."""
+    """Build the ordered catalog, merging standalone graph or terrain updates into published entries."""
     regions = _load_regions(regions_file)
     existing_by_id = _load_existing_catalog(existing_catalog)
     base_url = base_download_url.rstrip("/")
@@ -135,22 +251,56 @@ def build_catalog(
         region_id = terrain_file.name.removesuffix("-terrain.pmtiles")
         if region_id not in region_ids and _find_base_map_file(dist_dir, region_id, "PMTILES") is None:
             raise ValueError(f"Unknown terrain-only region: {region_id}")
+    if dist_dir.is_dir():
+        for candidate in sorted(dist_dir.iterdir()):
+            if not candidate.is_file():
+                continue
+            match = GRAPH_ASSET_RE.match(candidate.name)
+            if match:
+                region_id = match.group("region")
+                if region_id not in region_ids and _find_base_map_file(dist_dir, region_id, "PMTILES") is None:
+                    raise ValueError(f"Unknown graph-only region: {region_id}")
 
     entries: list[dict[str, Any]] = []
     for meta in regions:
         region_id = meta["id"]
         file_path = _find_base_map_file(dist_dir, region_id, meta.get("format", "PMTILES"))
         terrain_file = dist_dir / f"{region_id}-terrain.pmtiles"
+        graph_file = find_graph_file(dist_dir, region_id)
         if file_path is not None:
-            entries.append(_build_entry_from_dist(dist_dir, base_url, meta, file_path))
-        elif terrain_file.is_file():
+            entries.append(
+                _build_entry_from_dist(
+                    dist_dir,
+                    base_url,
+                    meta,
+                    file_path,
+                    content_addressed_graphs=content_addressed_graphs,
+                )
+            )
+        elif terrain_file.is_file() or graph_file is not None:
             if region_id not in existing_by_id:
+                if graph_file is not None and not terrain_file.is_file():
+                    raise ValueError(f"Graph-only update requires an existing catalog entry: {region_id}")
                 raise ValueError(f"Terrain-only update requires an existing catalog entry: {region_id}")
             entry = dict(existing_by_id[region_id])
-            entry.update(_terrain_fields(terrain_file, base_url))
+            if terrain_file.is_file():
+                entry.update(_terrain_fields(terrain_file, base_url))
+            if graph_file is not None:
+                entry.update(
+                    _graph_fields(graph_file, region_id, base_url, content_addressed=content_addressed_graphs)
+                )
             entries.append(entry)
         elif region_id in existing_by_id:
-            entries.append(_refresh_existing_entry(existing_by_id[region_id], meta))
+            if preserve_untouched:
+                entries.append(dict(existing_by_id[region_id]))
+            else:
+                entries.append(_refresh_existing_entry(existing_by_id[region_id], meta))
+
+    if preserve_untouched:
+        present_ids = {entry["id"] for entry in entries}
+        missing = sorted(set(existing_by_id) - present_ids)
+        if missing:
+            raise ValueError(f"Partial catalog update would remove existing regions: {missing}")
     return entries
 
 
@@ -163,6 +313,16 @@ if __name__ == "__main__":
     parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
     parser.add_argument("--existing-catalog", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--legacy-graph-urls",
+        action="store_true",
+        help="Emit legacy <region>-graph.sqlite URLs instead of content-addressed filenames",
+    )
+    parser.add_argument(
+        "--preserve-untouched",
+        action="store_true",
+        help="Keep untouched existing catalog entries verbatim and fail if any existing region would be removed",
+    )
     args = parser.parse_args()
 
     catalog = build_catalog(
@@ -170,6 +330,8 @@ if __name__ == "__main__":
         base_download_url=args.base_url,
         regions_file=args.regions_file,
         existing_catalog=args.existing_catalog,
+        content_addressed_graphs=not args.legacy_graph_urls,
+        preserve_untouched=args.preserve_untouched,
     )
     args.output.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(catalog)} region(s) to {args.output}")

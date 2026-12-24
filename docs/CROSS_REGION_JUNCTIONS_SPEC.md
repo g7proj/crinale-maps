@@ -1,6 +1,6 @@
 # Versioned Cross-Region Junctions Specification (Extension v1)
 
-**Status:** Generator implemented behind opt-in `--emit-junctions` (P2-02, disabled by default in CI until P2-05/P2-06); ready for Android reader implementation (P2-03).  
+**Status:** Generator implemented behind opt-in `--emit-junctions` (P2-02); Android reader and independent graph updates complete (P2-03, P2-04); CI verification, content-addressed graph URLs, and dry-run staging implemented (P2-05, `emit_junctions` remains disabled by default in CI until P2-06 passes).  
 **Applies to:** `<region>-graph.sqlite` (core schema version `1`) produced by `tools/mapgen/build_trail_graph.py` and consumed by Crinale (`:data` / `:domain`).
 
 ---
@@ -221,6 +221,14 @@ Rollback requires **zero app update** and **zero base-map or terrain re-download
 1. **Generator rollback:** Disable/omit the opt-in junction emission flag (introduced in P2-02) in `build_trail_graph.py` / `.github/workflows/build-maps.yml`. Outputs revert to plain schema v1 with all `junction_*` meta keys and tables omitted.
 2. **Catalog & release asset rollback:** Restore the previous `catalog.json` snapshot pointing to preserved plain-v1 `<region>-graph.sqlite` assets. Because `graphSchemaVersion` remains `"1"`, both old and new clients accept the rolled-back catalog immediately.
 3. **Client runtime behavior:** When a rolled-back plain-v1 package replaces an indexed package, the content-derived generation SHA-256 changes, invalidating cached topology, bridge hits, and bridge misses. Pairs involving the rolled-back region classify as `ABSENT` and transparently use `LEGACY_FALLBACK` (P1-05).
+
+### 7.3 Content-Addressed Publishing, Retention & Dry-Run Verification (P2-05)
+
+- **Content-addressed graph URLs:** `tools/mapgen/generate_catalog.py` publishes each graph package under `<region>-graph-<sha256>.sqlite` with matching `graphSha256`, `graphSizeBytes`, and `graphSchemaVersion = 1` (the client continues storing each installed graph locally under `<region>-graph.sqlite`).
+- **Two-phase pre-switch verification:** `tools/mapgen/graph_release.py` uploads all staged assets before modifying `catalog.json`, verifies every uploaded asset's status, size, and SHA-256, checks the remote catalog snapshot against concurrent drift, backs up `catalog-previous.json`, and restores `catalog-previous.json` automatically if the switch or readback verification fails.
+- **Partial rebuild verification:** For partial builds, adjacent overlapping neighbors derived from the full `regions.json` are fetched and verified against `existing-catalog.json` checksums. Pairs are checked for mutual coverage compatibility, coordinate deltas (`<= 0.5 m` same snapshot / `<= 5.0 m` cross snapshot), shared-junction counts, bidirectional reachability, and rejected proximity false matches, while untouched catalog entries remain identical.
+- **Rollback-safe asset retention:** Full-build cleanup (`compute_obsolete_assets`) retains `catalog.json`, `catalog-previous.json`, all assets referenced by the new catalog, and the previous catalog's `graphUrl` and `terrainUrl` assets so rolling back to the previous catalog always resolves its graph URLs.
+- **Dry-run staging:** Running `.github/workflows/build-maps.yml` with `dry_run=true` (or `graph_release.py dry-run`) stages `candidate-manifest.json`, `verification-report.json`, and `dry-run-summary.json`, simulates failure between asset upload and catalog switch, and verifies rollback without modifying `maps-latest`.
 
 ---
 
