@@ -151,26 +151,38 @@ def test_simplify_polyline_drops_collinear_points_and_keeps_corners() -> None:
 
 def test_prune_far_roads_keeps_roads_near_trails_only() -> None:
     trail = {"grade": "E", "surface": "path"}
-    near = {"grade": "", "surface": "road"}
-    far = {"grade": "", "surface": "road"}
+    track = {"grade": "", "surface": "track"}
+    road = {"grade": "", "surface": "road"}
     edges = [
         (trail, 1, 2, [], 100.0),
-        (near, 2, 3, [], 1000.0),
-        (far, 3, 4, [], 1500.0),
-        (far, 4, 5, [], 1500.0),
+        (road, 2, 3, [], 800.0),
+        (road, 3, 4, [], 500.0),
+        (road, 4, 5, [], 500.0),
+        (track, 2, 10, [], 1200.0),
+        (track, 10, 11, [], 600.0),
+        (track, 11, 12, [], 600.0),
+        (road, 10, 20, [], 300.0),
+        (track, 12, 13, [], 600.0),
     ]
     kept = btg.prune_far_roads(edges)
-    # Node 2 is at 0 m and node 3 is at 1000 m (<= 2000 m), so edge 3->4 is kept;
-    # node 4 is at 2500 m (> 2000 m) and node 5 is at 4000 m, so edge 4->5 is dropped.
-    assert btg.MAX_ROAD_DISTANCE_FROM_TRAIL_M == 2000.0
+    assert btg.MAX_ROAD_DISTANCE_FROM_TRAIL_M == 1000.0
+    assert btg.MAX_TRACK_DISTANCE_FROM_TRAIL_M == 2000.0
+    # Roads: node 2 (0 m) and node 3 (800 m <= 1000 m) keep 2->3 and 3->4; node 4 (> 1000 m) drops 4->5.
     assert edges[0] in kept and edges[1] in kept and edges[2] in kept
     assert edges[3] not in kept
+    # Tracks: node 10 (1200 m <= 2000 m) and node 11 (1800 m <= 2000 m) keep 2->10, 10->11, and 11->12;
+    # node 12 (> 2000 m) drops 12->13, and road 10->20 branching off a track at 1200 m (> 1000 m) is dropped.
+    assert edges[4] in kept and edges[5] in kept and edges[6] in kept
+    assert edges[7] not in kept
+    assert edges[8] not in kept
 
 
 def test_non_hiking_footways_excluded_unless_tagged_or_in_relation() -> None:
     assert not btg.is_walkable({"highway": "footway", "footway": "sidewalk"})
     assert not btg.is_walkable({"highway": "footway", "footway": "crossing"})
     assert not btg.is_walkable({"highway": "footway", "footway": "access_aisle"})
+    assert not btg.is_walkable({"highway": "path", "indoor": "yes"})
+    assert not btg.is_walkable({"highway": "footway", "indoor": "yes"})
     assert btg.is_walkable({"highway": "footway"})
     assert btg.is_walkable({"highway": "footway", "footway": "crossing"}, in_hiking_relation=True)
     assert btg.is_walkable({"highway": "footway", "footway": "crossing", "sac_scale": "hiking"})
@@ -180,23 +192,36 @@ def test_non_hiking_footways_excluded_unless_tagged_or_in_relation() -> None:
 def test_paved_urban_paths_do_not_seed_far_roads(tmp_path: Path) -> None:
     xml = """<?xml version='1.0' encoding='UTF-8'?>
 <osm version="0.6" generator="test">
-  <!-- Real trail near (46.000, 13.000) with a nearby paved path -->
+  <!-- Real trail near (46.000, 13.000) with a nearby paved path and nearby lit path -->
   <node id="1" lat="46.000" lon="13.000"/>
   <node id="2" lat="46.000" lon="13.004"/>
   <node id="3" lat="46.003" lon="13.004"/>
   <node id="4" lat="46.003" lon="13.008"/>
-  <!-- Isolated urban paved path + residential road > 2 km away -->
+  <node id="5" lat="46.000" lon="12.996"/>
+  <!-- Isolated urban paved path + residential road > 1 km away -->
   <node id="11" lat="46.040" lon="13.000"/>
   <node id="12" lat="46.040" lon="13.004"/>
   <node id="13" lat="46.043" lon="13.004"/>
-  <!-- Paved path in a hiking relation > 2 km away stays a seed -->
+  <!-- Paved path in a hiking relation > 1 km away stays a seed -->
   <node id="21" lat="46.070" lon="13.000"/>
   <node id="22" lat="46.070" lon="13.004"/>
   <node id="23" lat="46.073" lon="13.004"/>
-  <!-- Mixed surface (asphalt;gravel) path > 2 km away stays a seed -->
+  <!-- Mixed surface (asphalt;gravel) path > 1 km away stays a seed -->
   <node id="31" lat="46.090" lon="13.000"/>
   <node id="32" lat="46.090" lon="13.004"/>
   <node id="33" lat="46.093" lon="13.004"/>
+  <!-- Isolated lit path + street > 1 km away -->
+  <node id="41" lat="46.110" lon="13.000"/>
+  <node id="42" lat="46.110" lon="13.004"/>
+  <node id="43" lat="46.113" lon="13.004"/>
+  <!-- Isolated bicycle=designated path (without foot=designated) + street > 1 km away -->
+  <node id="51" lat="46.130" lon="13.000"/>
+  <node id="52" lat="46.130" lon="13.004"/>
+  <node id="53" lat="46.133" lon="13.004"/>
+  <!-- Shared bicycle=designated + foot=designated path > 1 km away stays a seed -->
+  <node id="61" lat="46.150" lon="13.000"/>
+  <node id="62" lat="46.150" lon="13.004"/>
+  <node id="63" lat="46.153" lon="13.004"/>
   <way id="1">
     <nd ref="1"/><nd ref="2"/>
     <tag k="highway" v="path"/><tag k="sac_scale" v="hiking"/><tag k="name" v="Real Trail"/>
@@ -204,6 +229,10 @@ def test_paved_urban_paths_do_not_seed_far_roads(tmp_path: Path) -> None:
   <way id="2">
     <nd ref="2"/><nd ref="3"/><nd ref="4"/>
     <tag k="highway" v="path"/><tag k="surface" v="asphalt"/><tag k="name" v="Near Paved Path"/>
+  </way>
+  <way id="3">
+    <nd ref="1"/><nd ref="5"/>
+    <tag k="highway" v="path"/><tag k="lit" v="yes"/><tag k="name" v="Near Lit Path"/>
   </way>
   <way id="11">
     <nd ref="11"/><nd ref="12"/>
@@ -229,6 +258,30 @@ def test_paved_urban_paths_do_not_seed_far_roads(tmp_path: Path) -> None:
     <nd ref="32"/><nd ref="33"/>
     <tag k="highway" v="residential"/><tag k="name" v="Mixed Connector"/>
   </way>
+  <way id="41">
+    <nd ref="41"/><nd ref="42"/>
+    <tag k="highway" v="path"/><tag k="lit" v="yes"/><tag k="name" v="Far Lit Path"/>
+  </way>
+  <way id="42">
+    <nd ref="42"/><nd ref="43"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Far Lit Street"/>
+  </way>
+  <way id="51">
+    <nd ref="51"/><nd ref="52"/>
+    <tag k="highway" v="path"/><tag k="bicycle" v="designated"/><tag k="name" v="Far Bike Path"/>
+  </way>
+  <way id="52">
+    <nd ref="52"/><nd ref="53"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Far Bike Street"/>
+  </way>
+  <way id="61">
+    <nd ref="61"/><nd ref="62"/>
+    <tag k="highway" v="path"/><tag k="bicycle" v="designated"/><tag k="foot" v="designated"/><tag k="name" v="Shared Multiuse Path"/>
+  </way>
+  <way id="62">
+    <nd ref="62"/><nd ref="63"/>
+    <tag k="highway" v="residential"/><tag k="name" v="Shared Connector"/>
+  </way>
   <relation id="900">
     <member type="way" ref="21" role=""/>
     <tag k="type" v="route"/><tag k="route" v="hiking"/><tag k="ref" v="H1"/>
@@ -238,17 +291,25 @@ def test_paved_urban_paths_do_not_seed_far_roads(tmp_path: Path) -> None:
     pbf = tmp_path / "urban.osm"
     pbf.write_text(xml, encoding="utf-8")
     out = tmp_path / "urban.sqlite"
-    btg.build_graph(pbf, (12.9, 45.95, 13.1, 46.15), None, out, slope_elevation, "urban-test")
+    counts = btg.build_graph(pbf, (12.9, 45.95, 13.1, 46.20), None, out, slope_elevation, "urban-test")
+    assert counts["path_edges"] + counts["track_edges"] + counts["road_edges"] == counts["edges"]
     with sqlite3.connect(out) as conn:
         names = {row[0] for row in conn.execute("SELECT name FROM edges")}
     assert "Real Trail" in names
     assert "Near Paved Path" in names
+    assert "Near Lit Path" in names
     assert "Urban Park Path" not in names
     assert "Urban Street" not in names
+    assert "Far Lit Path" not in names
+    assert "Far Lit Street" not in names
+    assert "Far Bike Path" not in names
+    assert "Far Bike Street" not in names
     assert "Relation Paved Path" in names
     assert "Relation Connector" in names
     assert "Mixed Surface Path" in names
     assert "Mixed Connector" in names
+    assert "Shared Multiuse Path" in names
+    assert "Shared Connector" in names
 
 
 # ---------------------------------------------------------------------------

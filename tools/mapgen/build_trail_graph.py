@@ -72,7 +72,8 @@ MIN_COMPONENT_LENGTH_M = 200.0
 POI_SNAP_RADIUS_M = 150.0
 ELEVATION_SMOOTHING_M = 3.0
 SIMPLIFY_TOLERANCE_M = 3.0
-MAX_ROAD_DISTANCE_FROM_TRAIL_M = 2000.0
+MAX_ROAD_DISTANCE_FROM_TRAIL_M = 1000.0
+MAX_TRACK_DISTANCE_FROM_TRAIL_M = 2000.0
 MAX_GRAPH_BYTES = 60 * 1024 * 1024
 EARTH_RADIUS_M = 6371008.8
 
@@ -486,6 +487,8 @@ def is_walkable(tags, *, in_hiking_relation: bool = False) -> bool:
         return False
     if tags.get("area", "") == "yes":
         return False
+    if tags.get("indoor", "").strip().lower() == "yes":
+        return False
     foot = tags.get("foot", "").strip()
     if foot == "no":
         return False
@@ -543,11 +546,18 @@ class WayCollector(osmium.SimpleHandler):
         name = pick_name(w.tags) or (rel_info["name"] if rel_info else "")
         if not grade and rel_info is not None and ref:
             grade = "UNKNOWN"
-        is_paved_urban_path = (
+        is_urban_non_trail_path = (
             highway == "path"
             and not grade
             and rel_info is None
-            and _is_paved_surface(w.tags.get("surface", ""))
+            and (
+                _is_paved_surface(w.tags.get("surface", ""))
+                or w.tags.get("lit", "").strip().lower() == "yes"
+                or (
+                    w.tags.get("bicycle", "").strip().lower() == "designated"
+                    and w.tags.get("foot", "").strip().lower() != "designated"
+                )
+            )
         )
         self.ways.append(
             {
@@ -557,7 +567,7 @@ class WayCollector(osmium.SimpleHandler):
                 "surface": surface_for(highway),
                 "ref": ref,
                 "name": name,
-                "is_trail": bool(grade) or highway == "via_ferrata" or (highway == "path" and not is_paved_urban_path),
+                "is_trail": bool(grade) or highway == "via_ferrata" or (highway == "path" and not is_urban_non_trail_path),
             }
         )
 
@@ -566,16 +576,21 @@ def is_trail_edge(way: dict) -> bool:
     return bool(way.get("is_trail")) or bool(way["grade"])
 
 
-def prune_far_roads(edges: list, max_distance_m: float = MAX_ROAD_DISTANCE_FROM_TRAIL_M) -> list:
-    """Keeps trails plus tracks/roads within ``max_distance_m`` (network distance) of a trail.
+def prune_far_roads(
+    edges: list,
+    max_distance_m: float = MAX_ROAD_DISTANCE_FROM_TRAIL_M,
+    max_track_distance_m: float = MAX_TRACK_DISTANCE_FROM_TRAIL_M,
+) -> list:
+    """Keeps trails plus tracks within ``max_track_distance_m`` and roads within ``max_distance_m``.
 
     Drops lowland/urban road networks that are useless for hiking and dominate the file size.
     """
-    adjacency: dict[int, list[tuple[int, float]]] = {}
+    adjacency: dict[int, list[tuple[int, float, bool]]] = {}
     sources: list[int] = []
     for way, a, b, _coords, length, *_ in edges:
-        adjacency.setdefault(a, []).append((b, length))
-        adjacency.setdefault(b, []).append((a, length))
+        is_track = way.get("surface") == "track"
+        adjacency.setdefault(a, []).append((b, length, is_track))
+        adjacency.setdefault(b, []).append((a, length, is_track))
         if is_trail_edge(way):
             sources.extend((a, b))
     dist: dict[int, float] = {node: 0.0 for node in sources}
@@ -585,12 +600,22 @@ def prune_far_roads(edges: list, max_distance_m: float = MAX_ROAD_DISTANCE_FROM_
         d, node = heapq.heappop(heap)
         if d > dist.get(node, math.inf):
             continue
-        for neighbor, length in adjacency.get(node, ()):
+        for neighbor, length, is_track in adjacency.get(node, ()):
+            edge_limit = max_track_distance_m if is_track else max_distance_m
             nd = d + length
-            if nd <= max_distance_m and nd < dist.get(neighbor, math.inf):
+            if nd <= edge_limit and nd < dist.get(neighbor, math.inf):
                 dist[neighbor] = nd
                 heapq.heappush(heap, (nd, neighbor))
-    return [e for e in edges if is_trail_edge(e[0]) or e[1] in dist or e[2] in dist]
+    kept = []
+    for e in edges:
+        way, a, b = e[0], e[1], e[2]
+        if is_trail_edge(way):
+            kept.append(e)
+            continue
+        limit = max_track_distance_m if way.get("surface") == "track" else max_distance_m
+        if dist.get(a, math.inf) <= limit or dist.get(b, math.inf) <= limit:
+            kept.append(e)
+    return kept
 
 
 class UnionFind:
@@ -929,7 +954,15 @@ def build_graph(
 
         poi_count = insert_pois(conn, places_path, kept_node_coords, elevation)
 
-        counts = {"nodes": len(used_nodes), "edges": len(kept), "pois": poi_count}
+        surface_counts = Counter(e[0]["surface"] for e in kept)
+        counts = {
+            "nodes": len(used_nodes),
+            "edges": len(kept),
+            "pois": poi_count,
+            "path_edges": surface_counts.get("path", 0),
+            "track_edges": surface_counts.get("track", 0),
+            "road_edges": surface_counts.get("road", 0),
+        }
         meta = {
             "schema_version": str(SCHEMA_VERSION),
             "region_id": region_id,
