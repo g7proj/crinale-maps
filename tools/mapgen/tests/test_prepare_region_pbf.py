@@ -148,13 +148,39 @@ def test_new_mountain_regions_use_native_dem_and_cross_border_extracts() -> None
     assert rainier["pbfSources"] == ["geofabrik:north-america/us/washington"]
 
     assert chamonix["nativeTerrainSource"] == "ign-tinitaly"
+    min_lon, min_lat, max_lon, max_lat = chamonix["bounds"]
+    # Core Mont Blanc and Western Alps landmarks remain inside the tightened bounds.
+    for lon, lat in (
+        (6.865, 45.833),  # Mont Blanc
+        (6.869, 45.924),  # Chamonix
+        (6.970, 45.797),  # Courmayeur
+        (7.317, 45.737),  # Aosta
+        (7.073, 46.103),  # Martigny
+    ):
+        assert min_lon <= lon <= max_lon and min_lat <= lat <= max_lat
+    # Urban lowland centers are excluded to keep the graph under the 60 MiB cap.
+    for lon, lat in (
+        (6.143, 46.204),  # Geneva
+        (6.632, 46.520),  # Lausanne
+    ):
+        assert not (min_lon <= lon <= max_lon and min_lat <= lat <= max_lat)
     for source in (
         "osmfr:france/rhone_alpes/haute_savoie",
         "osmfr:france/rhone_alpes/savoie",
         "osmfr:switzerland/valais",
+        "osmfr:switzerland/vaud",
         "osmfr:italy/valle_aosta",
+        "osmfr:italy/piemonte",
     ):
         assert source in chamonix["pbfSources"]
+    for removed in (
+        "osmfr:france/rhone_alpes/ain",
+        "osmfr:france/rhone_alpes/isere",
+        "osmfr:switzerland/geneva",
+        "osmfr:switzerland/fribourg",
+        "osmfr:switzerland/bern",
+    ):
+        assert removed not in chamonix["pbfSources"]
 
     # Native TINITALY upgrade workflow selects only the existing Italian Alpine sectors.
     assert not rainier.get("nativeTerrainHd")

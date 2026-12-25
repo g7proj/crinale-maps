@@ -23,7 +23,7 @@ def _xyz(lon: float, lat: float) -> tuple[int, int]:
 
 
 def test_source_request_is_numeric_bounded_and_native_resolution() -> None:
-    cells = ign._source_cells((6.0, 45.3, 7.75, 46.55))
+    cells = ign._source_cells((6.50, 45.50, 7.50, 46.28))
     assert 1 < len(cells) <= ign.MAX_SOURCE_CELLS
     assert len(set(cells)) == len(cells)
     url = urlparse(ign._cell_url(cells[0]))
