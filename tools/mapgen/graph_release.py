@@ -1356,7 +1356,39 @@ def run_dry_run_simulation(
             is_full_build=is_full_build,
             previous_catalog_path=prev_catalog_file,
         )
-        verified_new_graphs = verify_catalog_graph_urls_resolvable(publish_store, new_catalog, normalized_base_url)
+        untouched_graphs_preserved = 0
+        if is_full_build or has_seeded_assets:
+            verified_new_graphs = verify_catalog_graph_urls_resolvable(
+                publish_store, new_catalog, normalized_base_url
+            )
+        else:
+            manifest_path = publication_dir / "candidate-manifest.json"
+            if not manifest_path.is_file():
+                raise FileNotFoundError(f"Missing candidate manifest: {manifest_path}")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            selected_regions = set(manifest.get("selectedRegions", []))
+            if not selected_regions:
+                raise RuntimeError("Partial dry-run manifest has no selectedRegions")
+            selected_entries = [entry for entry in new_catalog if entry["id"] in selected_regions]
+            verified_new_graphs = verify_catalog_graph_urls_resolvable(
+                publish_store, selected_entries, normalized_base_url
+            )
+            prev_by_id = {entry["id"]: entry for entry in prev_catalog or []}
+            for entry in new_catalog:
+                if entry["id"] in selected_regions:
+                    continue
+                previous_entry = prev_by_id.get(entry["id"])
+                if previous_entry is None:
+                    raise RuntimeError(
+                        f"Untouched region '{entry['id']}' missing from previous catalog in partial dry-run"
+                    )
+                for key in ("graphUrl", "graphSha256", "graphSizeBytes"):
+                    if entry.get(key) != previous_entry.get(key):
+                        raise RuntimeError(
+                            f"Untouched region '{entry['id']}' changed '{key}' in partial dry-run"
+                        )
+                if entry.get("graphUrl"):
+                    untouched_graphs_preserved += 1
 
         previous_graphs_verified = 0
         rollback_check = "skipped_no_previous_catalog"
@@ -1375,6 +1407,7 @@ def run_dry_run_simulation(
         "failureBetweenUploadAndSwitch": "pass" if failure_caught else "fail",
         "previousAssetsSeeded": has_seeded_assets,
         "verifiedNewGraphs": verified_new_graphs,
+        "untouchedGraphsPreserved": untouched_graphs_preserved,
         "previousGraphUrlsVerified": previous_graphs_verified,
         "rollbackCheck": rollback_check,
         "publishResult": publish_result,

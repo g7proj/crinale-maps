@@ -461,6 +461,22 @@ def test_full_and_partial_indexed_dry_runs_and_rollback(tmp_path: Path) -> None:
     assert dry_partial["rollbackCheck"] == "pass"
     assert dry_partial["previousGraphUrlsVerified"] == 3
 
+    # CI partial dry-run omits existing_assets_dir: verify only staged graphs against
+    # the temp store and confirm untouched regions keep identical graph metadata.
+    dry_partial_ci = gr.run_dry_run_simulation(
+        pub_v3,
+        base_url=BASE_URL,
+        is_full_build=False,
+        existing_catalog_path=catalog_v2_path,
+    )
+    assert dry_partial_ci["status"] == "pass"
+    assert dry_partial_ci["failureBetweenUploadAndSwitch"] == "pass"
+    assert dry_partial_ci["previousAssetsSeeded"] is False
+    assert dry_partial_ci["rollbackCheck"] == "skipped_missing_existing_assets"
+    assert len(dry_partial_ci["verifiedNewGraphs"]) == 1
+    assert dry_partial_ci["verifiedNewGraphs"][0].startswith("region-a-graph-")
+    assert dry_partial_ci["untouchedGraphsPreserved"] == 2
+
     # 4. 3rd-generation full build retains v3 + v2 graphs and prunes v1 graphs.
     dist_v3_full = _build_full_dist(tmp_path / "build-v3-full", regions_file, emit_junctions=True, snapshot="ci-run:400")
     pub_v3_full = tmp_path / "pub-v3-full"
