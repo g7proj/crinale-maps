@@ -139,19 +139,14 @@
     "nativeTerrainSource": "ign-tinitaly",
     "area": "Chamonix, Monte Bianco, Courmayeur, Valle d'Aosta e Vallese",
     "format": "PMTILES",
-    "bounds": [6.00, 45.30, 7.75, 46.55],
+    "bounds": [6.50, 45.50, 7.50, 46.28],
     "centerLat": 45.91,
     "centerLon": 6.87,
     "pbfSources": [
       "osmfr:france/rhone_alpes/haute_savoie",
       "osmfr:france/rhone_alpes/savoie",
-      "osmfr:france/rhone_alpes/ain",
-      "osmfr:france/rhone_alpes/isere",
-      "osmfr:switzerland/geneva",
       "osmfr:switzerland/valais",
       "osmfr:switzerland/vaud",
-      "osmfr:switzerland/fribourg",
-      "osmfr:switzerland/bern",
       "osmfr:italy/valle_aosta",
       "osmfr:italy/piemonte"
     ]
