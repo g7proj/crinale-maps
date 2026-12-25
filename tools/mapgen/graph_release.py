@@ -151,6 +151,13 @@ def inspect_graph_artifact(
         if integrity != [("ok",)]:
             raise ValueError(f"Graph '{region_id}' failed SQLite integrity_check: {integrity}")
 
+        adjacency_indexed = btg.has_adjacency_indexes(conn)
+        pois_indexed = btg.has_pois_spatial_index(conn)
+        if adjacency_indexed:
+            btg.validate_adjacency_indexes(conn)
+        if pois_indexed:
+            btg.validate_pois_spatial_index(conn)
+
         has_ext_meta = any(key.startswith("junction_") for key in meta)
         has_ext_tables = bool(tables & EXTENSION_TABLES)
         has_extension = has_ext_meta or has_ext_tables
@@ -214,6 +221,8 @@ def inspect_graph_artifact(
         "nodeCount": node_count,
         "edgeCount": edge_count,
         "poiCount": poi_count,
+        "adjacencyIndexed": adjacency_indexed,
+        "poisIndexed": pois_indexed,
         "indexed": indexed,
         "junctionExtVersion": junction_ext_version,
         "junctionSourceSnapshot": junction_source_snapshot,

@@ -11,6 +11,11 @@ Schema (read-only for the app):
   edge_cells(cell, edge_id)   spatial grid: cell = lat_idx * 1_000_000 + lon_idx, idx = floor((coord+offset)/cell_size)
   pois(id, name, kind, lat_e6, lon_e6, ele, node_id)
 
+Non-breaking v1 lookup indexes (enabled by default, disable with ``--no-index-adjacency`` / ``--no-index-pois``):
+  idx_edges_from_node ON edges(from_node)
+  idx_edges_to_node   ON edges(to_node)
+  idx_pois_lat_lon    ON pois(lat_e6, lon_e6)
+
 Optional additive extension (``--emit-junctions``, see ``docs/CROSS_REGION_JUNCTIONS_SPEC.md``):
   junction_coverage(neighbor_region_id, min_lon_e6, min_lat_e6, max_lon_e6, max_lat_e6)
   shared_junctions(osm_node_id, node_id, lat_e6, lon_e6) + unique covering index idx_shared_junctions_node_id
@@ -51,6 +56,9 @@ from extract_hiking_and_places import (  # noqa: E402
 )
 
 SCHEMA_VERSION = 1
+IDX_EDGES_FROM_NODE = "idx_edges_from_node"
+IDX_EDGES_TO_NODE = "idx_edges_to_node"
+IDX_POIS_LAT_LON = "idx_pois_lat_lon"
 JUNCTION_EXT_VERSION = 1
 JUNCTION_OVERLAP_BUFFER_DEG = 0.005
 JUNCTION_COMPLETENESS_COMPLETE = "complete"
@@ -783,6 +791,95 @@ def validate_junction_extension(
     return {"junctions": junction_count, "junction_neighbors": len(neighbors)}
 
 
+def _has_non_partial_index(
+    conn: sqlite3.Connection,
+    table: str,
+    index_name: str,
+    expected_columns: tuple[str, ...],
+) -> bool:
+    """Returns True when ``index_name`` is a non-partial index on ``table`` matching ``expected_columns``."""
+    found = False
+    for row in conn.execute(f"PRAGMA index_list({table})").fetchall():
+        # PRAGMA index_list columns: seq, name, unique, origin, partial
+        if row[1] == index_name and int(row[4]) == 0:
+            found = True
+            break
+    if not found:
+        return False
+    info_rows = sorted(conn.execute(f"PRAGMA index_info('{index_name}')").fetchall(), key=lambda r: int(r[0]))
+    cols = [str(row[2]) for row in info_rows]
+    return cols == list(expected_columns)
+
+
+def has_adjacency_indexes(conn: sqlite3.Connection) -> bool:
+    """Returns True when both non-partial bidirectional edge adjacency indexes are present."""
+    return _has_non_partial_index(conn, "edges", IDX_EDGES_FROM_NODE, ("from_node",)) and _has_non_partial_index(
+        conn, "edges", IDX_EDGES_TO_NODE, ("to_node",)
+    )
+
+
+def has_pois_spatial_index(conn: sqlite3.Connection) -> bool:
+    """Returns True when the non-partial ``pois(lat_e6, lon_e6)`` spatial lookup index is present."""
+    return _has_non_partial_index(conn, "pois", IDX_POIS_LAT_LON, ("lat_e6", "lon_e6"))
+
+
+def validate_adjacency_indexes(conn: sqlite3.Connection) -> None:
+    """Verifies bidirectional adjacency index structure and SQLite query plans without ``ANALYZE``."""
+    if not has_adjacency_indexes(conn):
+        raise ValueError(f"Missing required adjacency indexes: {IDX_EDGES_FROM_NODE}, {IDX_EDGES_TO_NODE}")
+
+    plan_from = [
+        str(row[3])
+        for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM edges WHERE from_node = 1").fetchall()
+    ]
+    if not any(f"COVERING INDEX {IDX_EDGES_FROM_NODE}" in detail for detail in plan_from):
+        raise ValueError(f"Unexpected query plan for from_node ID lookup: {plan_from}")
+
+    plan_to = [
+        str(row[3])
+        for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM edges WHERE to_node = 1").fetchall()
+    ]
+    if not any(f"COVERING INDEX {IDX_EDGES_TO_NODE}" in detail for detail in plan_to):
+        raise ValueError(f"Unexpected query plan for to_node ID lookup: {plan_to}")
+
+    plan_union = [
+        str(row[3])
+        for row in conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id, from_node, to_node, length_m, ascent_m, descent_m, grade, surface "
+            "FROM edges WHERE from_node IN (1, 2) "
+            "UNION ALL "
+            "SELECT id, from_node, to_node, length_m, ascent_m, descent_m, grade, surface "
+            "FROM edges WHERE to_node IN (1, 2) AND from_node != to_node"
+        ).fetchall()
+    ]
+    if any("SCAN edges" in detail for detail in plan_union):
+        raise ValueError(f"Unexpected full table scan in adjacency UNION ALL plan: {plan_union}")
+    if not any(f"INDEX {IDX_EDGES_FROM_NODE}" in detail for detail in plan_union):
+        raise ValueError(f"Missing {IDX_EDGES_FROM_NODE} in adjacency UNION ALL plan: {plan_union}")
+    if not any(f"INDEX {IDX_EDGES_TO_NODE}" in detail for detail in plan_union):
+        raise ValueError(f"Missing {IDX_EDGES_TO_NODE} in adjacency UNION ALL plan: {plan_union}")
+
+
+def validate_pois_spatial_index(conn: sqlite3.Connection) -> None:
+    """Verifies POI spatial index structure and SQLite range query plan without ``ANALYZE``."""
+    if not has_pois_spatial_index(conn):
+        raise ValueError(f"Missing required POI spatial index: {IDX_POIS_LAT_LON}")
+
+    plan = [
+        str(row[3])
+        for row in conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id, name, kind, lat_e6, lon_e6, ele, node_id FROM pois "
+            "WHERE lat_e6 BETWEEN 46000000 AND 46010000 AND lon_e6 BETWEEN 13000000 AND 13010000"
+        ).fetchall()
+    ]
+    if any("SCAN pois" in detail for detail in plan):
+        raise ValueError(f"Unexpected full table scan in POI bounding-box plan: {plan}")
+    if not any(f"INDEX {IDX_POIS_LAT_LON}" in detail for detail in plan):
+        raise ValueError(f"Missing {IDX_POIS_LAT_LON} in POI bounding-box plan: {plan}")
+
+
 def build_graph(
     pbf_path: Path,
     bounds: Bounds,
@@ -797,6 +894,8 @@ def build_graph(
     source_snapshot: str | None = None,
     overlap_buffer_deg: float = JUNCTION_OVERLAP_BUFFER_DEG,
     max_graph_bytes: int = MAX_GRAPH_BYTES,
+    index_adjacency: bool = True,
+    index_pois: bool = True,
 ) -> dict[str, int]:
     started = time.perf_counter()
     self_e6 = quantize_bounds_e6(bounds)
@@ -1017,11 +1116,21 @@ def build_graph(
                 if len(str(value).encode("utf-8")) > MAX_META_VALUE_LENGTH:
                     raise ValueError(f"Meta value for '{key}' exceeds {MAX_META_VALUE_LENGTH} UTF-8 bytes")
 
+        if index_adjacency:
+            conn.execute(f"CREATE INDEX {IDX_EDGES_FROM_NODE} ON edges (from_node)")
+            conn.execute(f"CREATE INDEX {IDX_EDGES_TO_NODE} ON edges (to_node)")
+        if index_pois:
+            conn.execute(f"CREATE INDEX {IDX_POIS_LAT_LON} ON pois (lat_e6, lon_e6)")
+
         conn.executemany("INSERT INTO meta VALUES (?, ?)", meta.items())
         if emit_junctions:
             validate_junction_extension(conn, region_id, self_e6, buffer_e6)
         conn.commit()
         conn.execute("VACUUM")
+        if index_adjacency:
+            validate_adjacency_indexes(conn)
+        if index_pois:
+            validate_pois_spatial_index(conn)
     finally:
         conn.close()
 
@@ -1094,6 +1203,16 @@ if __name__ == "__main__":
     parser.add_argument("--source-snapshot", type=str, default=None)
     parser.add_argument("--overlap-buffer-deg", type=float, default=JUNCTION_OVERLAP_BUFFER_DEG)
     parser.add_argument("--max-graph-bytes", type=int, default=MAX_GRAPH_BYTES)
+    parser.add_argument(
+        "--no-index-adjacency",
+        action="store_true",
+        help="Omit bidirectional edges(from_node)/edges(to_node) B-tree lookup indexes",
+    )
+    parser.add_argument(
+        "--no-index-pois",
+        action="store_true",
+        help="Omit pois(lat_e6, lon_e6) B-tree spatial lookup index",
+    )
     args = parser.parse_args()
 
     dem = HgtDem(args.dem_cache)
@@ -1109,4 +1228,6 @@ if __name__ == "__main__":
         source_snapshot=args.source_snapshot,
         overlap_buffer_deg=args.overlap_buffer_deg,
         max_graph_bytes=args.max_graph_bytes,
+        index_adjacency=not args.no_index_adjacency,
+        index_pois=not args.no_index_pois,
     )
