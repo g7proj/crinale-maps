@@ -41,7 +41,6 @@ import urllib.error
 import urllib.request
 from array import array
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -892,6 +891,7 @@ def build_graph(
     regions_file: Path | None = None,
     region_bounds: list[tuple[str, Bounds]] | None = None,
     source_snapshot: str | None = None,
+    generated_at: str | None = None,
     overlap_buffer_deg: float = JUNCTION_OVERLAP_BUFFER_DEG,
     max_graph_bytes: int = MAX_GRAPH_BYTES,
     index_adjacency: bool = True,
@@ -1062,11 +1062,13 @@ def build_graph(
             "track_edges": surface_counts.get("track", 0),
             "road_edges": surface_counts.get("road", 0),
         }
+        osm_timestamp = read_osm_timestamp(pbf_path)
+        resolved_generated_at = generated_at if generated_at is not None else osm_timestamp
         meta = {
             "schema_version": str(SCHEMA_VERSION),
             "region_id": region_id,
             "osm_timestamp": osm_timestamp,
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "generated_at": resolved_generated_at,
             "bbox": ",".join(str(v) for v in bounds),
             "cell_size_deg": str(CELL_SIZE_DEG),
             "node_count": str(counts["nodes"]),
@@ -1112,9 +1114,10 @@ def build_graph(
                     "junction_count": str(len(junction_rows)),
                 }
             )
-            for key, value in meta.items():
-                if len(str(value).encode("utf-8")) > MAX_META_VALUE_LENGTH:
-                    raise ValueError(f"Meta value for '{key}' exceeds {MAX_META_VALUE_LENGTH} UTF-8 bytes")
+
+        for key, value in meta.items():
+            if len(str(value).encode("utf-8")) > MAX_META_VALUE_LENGTH:
+                raise ValueError(f"Meta value for '{key}' exceeds {MAX_META_VALUE_LENGTH} UTF-8 bytes")
 
         if index_adjacency:
             conn.execute(f"CREATE INDEX {IDX_EDGES_FROM_NODE} ON edges (from_node)")
@@ -1201,6 +1204,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--regions-file", type=Path, default=DEFAULT_REGIONS_FILE)
     parser.add_argument("--source-snapshot", type=str, default=None)
+    parser.add_argument(
+        "--generated-at",
+        type=str,
+        default=None,
+        help="Optional override for meta.generated_at (defaults to osm_timestamp for deterministic builds)",
+    )
     parser.add_argument("--overlap-buffer-deg", type=float, default=JUNCTION_OVERLAP_BUFFER_DEG)
     parser.add_argument("--max-graph-bytes", type=int, default=MAX_GRAPH_BYTES)
     parser.add_argument(
@@ -1226,6 +1235,7 @@ if __name__ == "__main__":
         emit_junctions=args.emit_junctions,
         regions_file=args.regions_file,
         source_snapshot=args.source_snapshot,
+        generated_at=args.generated_at,
         overlap_buffer_deg=args.overlap_buffer_deg,
         max_graph_bytes=args.max_graph_bytes,
         index_adjacency=not args.no_index_adjacency,

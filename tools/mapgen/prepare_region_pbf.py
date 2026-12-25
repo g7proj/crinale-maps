@@ -237,7 +237,15 @@ def deduplicate_pbf(input_path: Path, output_path: Path) -> int:
 
     tmp_output = output_path.with_name(f"dedup-{output_path.name}")
     tmp_output.unlink(missing_ok=True)
-    writer = osmium.SimpleWriter(str(tmp_output))
+    header = osmium.io.Header()
+    try:
+        with osmium.io.Reader(str(input_path)) as reader:
+            replication_ts = str(reader.header().get("osmosis_replication_timestamp") or "").strip()
+            if replication_ts:
+                header.set("osmosis_replication_timestamp", replication_ts)
+    except Exception:  # noqa: BLE001 - header preservation is best-effort for XML test inputs
+        pass
+    writer = osmium.SimpleWriter(str(tmp_output), header=header)
     try:
         deduper = _DeduplicatingWriter(writer, duplicates)
         deduper.apply_file(str(input_path), locations=False)

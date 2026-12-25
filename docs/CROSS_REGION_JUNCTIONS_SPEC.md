@@ -107,6 +107,7 @@ CREATE UNIQUE INDEX idx_shared_junctions_node_id
 - **64-bit OSM node IDs:** SQLite `INTEGER` stores signed 64-bit integers (`1 .. 9223372036854775807`), handling current OSM node IDs exceeding `2^32`.
 - **Intra-graph coordinate equality:** Every row must satisfy `shared_junctions.lat_e6 = nodes.lat_e6` and `shared_junctions.lon_e6 = nodes.lon_e6` for its referenced `node_id`.
 - **Build-time checks (P2-02):** Enable `PRAGMA foreign_keys = ON` during insertion; insert `shared_junctions` rows sorted ascending by `osm_node_id` and `junction_coverage` rows sorted ascending by `neighbor_region_id`; run `PRAGMA foreign_key_check` (must return zero rows) and `PRAGMA integrity_check` (must return `"ok"`) before `VACUUM`.
+- **Deterministic metadata:** `meta.generated_at` defaults to `meta.osm_timestamp` (overridable via `--generated-at`) and CI omits per-run `ci-run:<run_id>` snapshot overrides so rebuilding unchanged OSM inputs yields byte-identical SQLite packages and SHA-256 digests.
 
 ### 3.4 Lookup Indexes & Verified Query Plans
 

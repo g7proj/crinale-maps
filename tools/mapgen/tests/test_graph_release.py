@@ -787,6 +787,8 @@ def test_build_maps_workflow_keeps_junctions_opt_in_and_uses_graph_release() -> 
     assert "dry_run:\n        description:" in workflow
     assert "default: false" in workflow
     assert "--emit-junctions" in workflow
+    assert "--source-snapshot" not in workflow
+    assert "ci-run:" not in workflow
     assert "graph_release.py fetch-pinned-neighbors" in workflow
     assert "graph_release.py stage" in workflow
     assert "graph_release.py dry-run" in workflow

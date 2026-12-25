@@ -406,3 +406,36 @@ def test_download_extract_falls_back_to_ipv4(tmp_path: Path, monkeypatch) -> Non
     assert "--ipv4" not in calls[0]
     assert "--ipv4" in calls[1]
     assert target.read_bytes() == b"complete"
+
+
+def test_deduplicate_pbf_preserves_replication_timestamp(tmp_path: Path) -> None:
+    timestamp = "2026-12-25T12:00:00Z"
+    source_xml = tmp_path / "source.osm"
+    source_xml.write_text(
+        """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="1" lat="46.500" lon="13.500"/>
+  <node id="1" version="2" lat="46.501" lon="13.501"/>
+  <node id="2" version="1" lat="46.502" lon="13.502"/>
+</osm>
+""",
+        encoding="utf-8",
+    )
+    raw_pbf = tmp_path / "raw-ts.osm.pbf"
+    out_pbf = tmp_path / "clean-ts.osm.pbf"
+    header = osmium.io.Header()
+    header.set("osmosis_replication_timestamp", timestamp)
+    writer = osmium.SimpleWriter(str(raw_pbf), header=header)
+    try:
+        class _Copy(osmium.SimpleHandler):
+            def node(self, n):
+                writer.add_node(n)
+
+        _Copy().apply_file(str(source_xml), locations=False)
+    finally:
+        writer.close()
+
+    dropped = prp.deduplicate_pbf(raw_pbf, out_pbf)
+    assert dropped == 1
+    with osmium.io.Reader(str(out_pbf)) as reader:
+        assert reader.header().get("osmosis_replication_timestamp") == timestamp

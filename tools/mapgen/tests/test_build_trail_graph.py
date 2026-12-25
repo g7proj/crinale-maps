@@ -920,3 +920,60 @@ def test_validate_junction_extension_rejects_corruption(tmp_path: Path) -> None:
             conn.commit()
             with pytest.raises(ValueError, match=expected_error):
                 btg.validate_junction_extension(conn, "region-a", self_e6, buffer_e6)
+
+
+def test_build_graph_is_byte_deterministic(tmp_path: Path) -> None:
+    pbf = tmp_path / "det.osm"
+    pbf.write_text(OSM_XML, encoding="utf-8")
+    region_bounds = [
+        ("test-region", BOUNDS),
+        ("east-neighbor", (13.1000, 45.9, 13.3000, 46.1)),
+    ]
+
+    plain_a = tmp_path / "plain-a.sqlite"
+    plain_b = tmp_path / "plain-b.sqlite"
+    btg.build_graph(pbf, BOUNDS, None, plain_a, slope_elevation, "test-region")
+    btg.build_graph(pbf, BOUNDS, None, plain_b, slope_elevation, "test-region")
+    assert plain_a.read_bytes() == plain_b.read_bytes()
+    with sqlite3.connect(plain_a) as conn:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        assert meta["generated_at"] == meta["osm_timestamp"]
+
+    ext_a = tmp_path / "ext-a.sqlite"
+    ext_b = tmp_path / "ext-b.sqlite"
+    btg.build_graph(
+        pbf,
+        BOUNDS,
+        None,
+        ext_a,
+        slope_elevation,
+        "test-region",
+        emit_junctions=True,
+        region_bounds=region_bounds,
+    )
+    btg.build_graph(
+        pbf,
+        BOUNDS,
+        None,
+        ext_b,
+        slope_elevation,
+        "test-region",
+        emit_junctions=True,
+        region_bounds=region_bounds,
+    )
+    assert ext_a.read_bytes() == ext_b.read_bytes()
+
+    override_ts = "2026-12-25T12:00:00+00:00"
+    overridden = tmp_path / "override.sqlite"
+    btg.build_graph(
+        pbf,
+        BOUNDS,
+        None,
+        overridden,
+        slope_elevation,
+        "test-region",
+        generated_at=override_ts,
+    )
+    with sqlite3.connect(overridden) as conn:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        assert meta["generated_at"] == override_ts
