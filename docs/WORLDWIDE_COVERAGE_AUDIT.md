@@ -1,6 +1,6 @@
 # Worldwide Coverage Audit — Crinale & `crinale-maps`
 
-**Status:** Completed audit (`Q8-02`); `emit_junctions` enabled by default after verified real-PBF `northeast` dry run (`51935433955`, 2026-12-26).
+**Status:** Completed audit (`Q8-02`); `emit_junctions` enabled by default and live-published for the 7 `northeast` sectors on `maps-latest` (run `51942123400`, 2026-12-26).
 
 This document records the geographic limits, licensing obligations, redistribution rights, update cadence, and hosting-cost analysis for expanding **Crinale** offline terrain and named-place coverage beyond the current 9 regional sectors.
 
@@ -65,3 +65,5 @@ This document records the geographic limits, licensing obligations, redistributi
 ## 5. `emit_junctions` Production Rollout Gate
 
 **Completed (2026-12-26):** Manual `workflow_dispatch` dry run [`51935433955`](https://github.com/g7proj/crinale-maps/actions/runs/51935433955) succeeded across all `20/20` jobs (`northeast`, all 7 overlapping sectors, `publish-catalog`, `graph-release-report`, and `dry-run-publication`) without modifying `maps-latest`. `emit_junctions` is now **`true` by default** on both `workflow_dispatch` and scheduled builds in `.github/workflows/build-maps.yml`; pass `emit_junctions=false` on `workflow_dispatch` if a plain-v1 rollback build is ever needed.
+
+**Live publication verified (2026-12-26):** Workflow run [`51942123400`](https://github.com/g7proj/crinale-maps/actions/runs/51942123400) promoted the verified `northeast` dry-run artifacts to `maps-latest` (`52` release assets, `9/9` regions intact, `0` missing or mismatched assets, `catalog-previous.json` and previous content-addressed graph assets retained for rollback; `mount-rainier` and `chamonix-mont-blanc` unchanged). Independent download of the live `alto-adige-nord` graph SQLite verified its exact SHA-256 checksum along with `junction_coverage`, `shared_junctions`, and `idx_shared_junctions_node_id`.

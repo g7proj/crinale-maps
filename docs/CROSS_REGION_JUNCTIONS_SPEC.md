@@ -1,6 +1,6 @@
 # Versioned Cross-Region Junctions Specification (Extension v1)
 
-**Status:** Generator implemented behind opt-in `--emit-junctions` (P2-02); Android reader and independent graph updates complete (P2-03, P2-04); CI verification, content-addressed graph URLs, and dry-run staging implemented (P2-05, `emit_junctions` remains disabled by default in CI until P2-06 passes).  
+**Status:** Generator implemented (`P2-02`), Android reader and independent graph updates complete (`P2-03`, `P2-04`), CI verification and content-addressed graph URLs complete (`P2-05`, `P2-06`). `emit_junctions` is now enabled by default in CI and live-published for the 7 `northeast` sectors on `maps-latest` (run `51942123400`, 2026-12-26, following verified dry run `51935433955`); pass `emit_junctions=false` on `workflow_dispatch` for plain-v1 rollback.  
 **Applies to:** `<region>-graph.sqlite` (core schema version `1`) produced by `tools/mapgen/build_trail_graph.py` and consumed by Crinale (`:data` / `:domain`).
 
 ---
