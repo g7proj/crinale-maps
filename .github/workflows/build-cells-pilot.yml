@@ -1,0 +1,44 @@
+name: Validate Coverage Cells Pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate and stage pilot cell derivation without modifying maps-latest
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate-cells:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --break-system-packages osmium numpy pillow rasterio pmtiles==3.8.2 pytest
+
+      - name: Run full map tooling test suite
+        run: python3 -m pytest -q tools/mapgen/tests
+
+      - name: Derive and report 3-continent pilot cells
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from tools.mapgen.coverage_cells import derive_cells_for_bounds
+
+          areas = json.loads(Path("tools/mapgen/pilot_areas.json").read_text(encoding="utf-8"))
+          seen = {}
+          for area in areas:
+              cells = derive_cells_for_bounds(*area["bounds"])
+              print(f"{area['id']} ({area['continent']}): {[c.cell_id for c in cells]}")
+              for cell in cells:
+                  seen[cell.cell_id] = seen.get(cell.cell_id, 0) + 1
+          shared = sorted(cid for cid, count in seen.items() if count > 1)
+          print(f"Unique cells: {len(seen)}, shared cells: {shared}")
+          PY

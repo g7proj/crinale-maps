@@ -44,6 +44,8 @@ Mount Rainier uses the [USGS 3DEP 1/3 arc-second seamless DEM](https://data.usgs
 
 Run the manual [Upgrade Native Alpine Terrain workflow](.github/workflows/upgrade-terrain.yml) to upgrade the five published terrain archives independently of the full map build. It verifies the current catalog checksums, preserves the published z8–12 tile payloads, and replaces the native z13 level using `tools/mapgen/upgrade_terrain.py`. All five archives are built and uploaded under content-addressed asset names before the catalog is switched. The catalog update is restricted to their terrain metadata, and the application continues to store each archive under its stable regional filename.
 
+- `g7proj/crinale-maps` worldwide expansion tooling: [`docs/WORLDWIDE_COVERAGE_AUDIT.md`](docs/WORLDWIDE_COVERAGE_AUDIT.md) documents licensing, latitude/antimeridian limits, and hosting costs; [`tools/mapgen/coverage_cells.py`](tools/mapgen/coverage_cells.py) and [`tools/mapgen/pilot_areas.json`](tools/mapgen/pilot_areas.json) provide repeatable `1° × 1°` degree-aligned cell generation with half-open border partitioning and resumable checksum-verified manifests (validated via [`.github/workflows/build-cells-pilot.yml`](.github/workflows/build-cells-pilot.yml)). `emit_junctions` remains `false` by default pending a remote real-PBF CI dry run.
+
 ### Tooling tests
 ```bash
 pip install osmium numpy pillow rasterio pmtiles==3.8.2 pytest

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "pilot-dolomiti-core",
+    "displayName": "Dolomiti Core (Pilot)",
+    "continent": "Europe",
+    "bounds": [11.5, 46.2, 12.5, 46.8]
+  },
+  {
+    "id": "pilot-carnic-alps",
+    "displayName": "Carnic Alps (Pilot)",
+    "continent": "Europe",
+    "bounds": [12.2, 46.2, 13.5, 46.8]
+  },
+  {
+    "id": "pilot-cascades-rainier",
+    "displayName": "Mount Rainier Cascades (Pilot)",
+    "continent": "North America",
+    "bounds": [-122.2, 46.5, -121.3, 47.1]
+  },
+  {
+    "id": "pilot-patagonia-fitzroy",
+    "displayName": "Patagonia Fitz Roy (Pilot)",
+    "continent": "South America",
+    "bounds": [-73.5, -49.6, -72.5, -48.9]
+  },
+  {
+    "id": "pilot-nz-aoraki",
+    "displayName": "Aoraki / Mount Cook (Pilot)",
+    "continent": "Oceania",
+    "bounds": [169.5, -44.0, 170.5, -43.2]
+  }
+]
