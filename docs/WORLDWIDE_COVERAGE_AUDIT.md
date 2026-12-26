@@ -1,6 +1,6 @@
 # Worldwide Coverage Audit — Crinale & `crinale-maps`
 
-**Status:** Completed audit (`Q8-02`); `emit_junctions` remains opt-in pending a remote real-PBF CI dry run.
+**Status:** Completed audit (`Q8-02`); `emit_junctions` enabled by default after verified real-PBF `northeast` dry run (`51935433955`, 2026-12-26).
 
 This document records the geographic limits, licensing obligations, redistribution rights, update cadence, and hosting-cost analysis for expanding **Crinale** offline terrain and named-place coverage beyond the current 9 regional sectors.
 
@@ -64,7 +64,4 @@ This document records the geographic limits, licensing obligations, redistributi
 
 ## 5. `emit_junctions` Production Rollout Gate
 
-`emit_junctions` remains **`false` by default** in `.github/workflows/build-maps.yml`. Before switching the default to `true`:
-1. Trigger a manual `workflow_dispatch` on `g7proj/crinale-maps` with `region=northeast`, `emit_junctions=true`, `dry_run=true`.
-2. Inspect the staged `candidate-manifest.json`, `verification-report.json`, and `dry-run-summary.json` artifacts to verify every cross-border junction pair passed fingerprint, coordinate-drift (`<= 5.0 m`), and rollback-retention checks on real Geofabrik/OSM.fr PBF inputs.
-3. Only after that remote CI dry run succeeds should a dedicated commit flip `emit_junctions` default to `true`.
+**Completed (2026-12-26):** Manual `workflow_dispatch` dry run [`51935433955`](https://github.com/g7proj/crinale-maps/actions/runs/51935433955) succeeded across all `20/20` jobs (`northeast`, all 7 overlapping sectors, `publish-catalog`, `graph-release-report`, and `dry-run-publication`) without modifying `maps-latest`. `emit_junctions` is now **`true` by default** on both `workflow_dispatch` and scheduled builds in `.github/workflows/build-maps.yml`; pass `emit_junctions=false` on `workflow_dispatch` if a plain-v1 rollback build is ever needed.

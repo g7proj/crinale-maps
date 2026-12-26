@@ -27,9 +27,9 @@ on:
         default: ''
         type: string
       emit_junctions:
-        description: Emit versioned cross-region junction extension v1 (opt-in until P2-06 passes)
+        description: Emit versioned cross-region junction extension v1 (enabled by default; set false for plain-v1 rollback)
         required: false
-        default: false
+        default: true
         type: boolean
       dry_run:
         description: Stage and verify release artifacts without modifying maps-latest
@@ -75,7 +75,7 @@ jobs:
         env:
           INPUT_REGION: ${{ inputs.region || 'all' }}
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || '' }}
-          INPUT_EMIT_JUNCTIONS: ${{ inputs.emit_junctions || false }}
+          INPUT_EMIT_JUNCTIONS: ${{ inputs.emit_junctions }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -88,7 +88,8 @@ jobs:
           regions = json.loads(Path("tools/mapgen/regions.json").read_text(encoding="utf-8"))
           by_id = {r["id"]: r for r in regions}
           is_dispatch = os.environ["EVENT_NAME"] == "workflow_dispatch"
-          emit_junctions = is_dispatch and os.environ["INPUT_EMIT_JUNCTIONS"].lower() == "true"
+          raw_emit = os.environ["INPUT_EMIT_JUNCTIONS"].strip().lower()
+          emit_junctions = (raw_emit != "false") if is_dispatch else True
           dry_run = is_dispatch and os.environ["INPUT_DRY_RUN"].lower() == "true"
           selected, is_full = select_regions(
               regions, os.environ["INPUT_REGION"], scheduled=os.environ["EVENT_NAME"] == "schedule"

@@ -779,13 +779,15 @@ def test_publish_aborts_on_corrupt_asset_drift_and_rolls_back_readback_failure(t
         )
 
 
-def test_build_maps_workflow_keeps_junctions_opt_in_and_uses_graph_release() -> None:
+def test_build_maps_workflow_enables_junctions_by_default_and_uses_graph_release() -> None:
     workflow = (Path(__file__).resolve().parents[3] / ".github" / "workflows" / "build-maps.yml").read_text(
         encoding="utf-8"
     )
-    assert "emit_junctions:\n        description:" in workflow
-    assert "dry_run:\n        description:" in workflow
-    assert "default: false" in workflow
+    emit_block = workflow.split("emit_junctions:\n", 1)[1].split("dry_run:\n", 1)[0]
+    dry_run_block = workflow.split("dry_run:\n", 1)[1].split("schedule:\n", 1)[0]
+    assert "default: true" in emit_block
+    assert "default: false" in dry_run_block
+    assert 'emit_junctions = (raw_emit != "false") if is_dispatch else True' in workflow
     assert "--emit-junctions" in workflow
     assert "--source-snapshot" not in workflow
     assert "ci-run:" not in workflow

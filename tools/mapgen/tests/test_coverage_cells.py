@@ -171,8 +171,10 @@ def test_three_continent_pilot_manifest_and_shared_cell_deduplication(tmp_path: 
     assert summary["savedBytes"] > 0
 
 
-def test_build_maps_workflow_keeps_emit_junctions_disabled_by_default() -> None:
+def test_build_maps_workflow_enables_emit_junctions_by_default_with_rollback() -> None:
     workflow_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "build-maps.yml"
     content = workflow_path.read_text(encoding="utf-8")
-    assert "emit_junctions:" in content
-    assert "default: false" in content
+    emit_block = content.split("emit_junctions:\n", 1)[1].split("dry_run:\n", 1)[0]
+    dry_run_block = content.split("dry_run:\n", 1)[1].split("schedule:\n", 1)[0]
+    assert "default: true" in emit_block
+    assert "default: false" in dry_run_block
